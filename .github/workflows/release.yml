@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".TrimStart('v')
+            $tag = "v$v"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $v = $tag.TrimStart('v')
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Clippy & tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build Chiselith release
+        run: cargo build --release
+
+      - name: Download private FFmpeg essentials bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, ff_tmp | Out-Null
+          Copy-Item target\release\chiselith.exe dist\chiselith.exe
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ff_tmp\ffmpeg.zip
+          Expand-Archive -Path ff_tmp\ffmpeg.zip -DestinationPath ff_tmp\extracted -Force
+          $ffmpeg = Get-ChildItem ff_tmp\extracted -Filter ffmpeg.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $ffprobe = Get-ChildItem ff_tmp\extracted -Filter ffprobe.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $license = Get-ChildItem ff_tmp\extracted -Filter LICENSE -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpeg -or -not $ffprobe) { throw "FFmpeg binaries missing from archive" }
+          Copy-Item $ffmpeg dist\ffmpeg.exe
+          Copy-Item $ffprobe dist\ffprobe.exe
+          if ($license) { Copy-Item $license dist\LICENSE.txt } else { "FFmpeg essentials build" | Set-Content dist\LICENSE.txt }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "/DBundleDir=dist" installer.iss
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "Chiselith ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          files: dist/Chiselith-Setup-v${{ steps.ver.outputs.version }}.exe
