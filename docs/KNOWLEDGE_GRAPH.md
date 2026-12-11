@@ -8,6 +8,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `agents_rule` | `AGENTS.md` | Rule | Always-on instructions: KG/context/skills protocol + Ponytail (`full`) | Context/KG/skills rules, Ponytail coding discipline | `references -> project_context`, `references -> knowledge_graph`, `references -> skills_doc`, `references -> skill_ponytail` |
 | `project_context` | `docs/PROJECT_CONTEXT.md` | Doc | Living project spec, stack, env status, mod log | v1 decisions, planned stack, env status | `summarizes -> project_root` |
+| `readme_doc` | `README.md`, `docs/media/chiselith-icon.png`, `docs/media/ascii-samples.png` | Doc | Project README, visual icon & TrueColor/Mono ASCII samples, installation & usage guide | Overview, installer/build instructions, UI & tray controls, architecture | `documents -> project_root` |
 | `knowledge_graph` | `docs/KNOWLEDGE_GRAPH.md` | Doc | Structural map of files, modules, symbols, edges | Node & edge tables | `maps -> project_root` |
 | `skills_doc` | `docs/SKILLS.md` | Doc | Registry of project & global skills and when to use each | Workspace & global skill tables | `indexes -> .agents/skills/*`, `indexes -> skill_ponytail` |
 | `skill_grill_me` | `.agents/skills/grill-me/SKILL.md` | Skill | `/grill-me` skill entrypoint | Delegates to `grilling` | `calls -> skill_grilling` |
