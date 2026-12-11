@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,7 +118,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32) -> Result<MediaPlayer, String> 
     let (out_w, out_h) = compute_scaled_dimensions(src_w, src_h, 640);
     let vf = format!("fps={},scale={}:{}", fps_cap.clamp(5, 60), out_w, out_h);
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(resolve_tool("ffmpeg.exe"));
     // -re paces decode to real-time 1x speed so the pipe thread doesn't spin at 100% CPU.
     cmd.args([
         "-hide_banner",
@@ -140,7 +140,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32) -> Result<MediaPlayer, String> 
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn ffmpeg.exe: {e}"))?;
+        .map_err(|e| tool_missing_or_err("ffmpeg.exe", e))?;
     let mut stdout = child
         .stdout
         .take()
@@ -187,7 +187,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32) -> Result<MediaPlayer, String> 
 }
 
 fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(resolve_tool("ffprobe.exe"));
     cmd.args([
         "-v",
         "error",
@@ -208,7 +208,7 @@ fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
 
     let out = cmd
         .output()
-        .map_err(|e| format!("Failed to run ffprobe.exe: {e}"))?;
+        .map_err(|e| tool_missing_or_err("ffprobe.exe", e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("ffprobe error: {}", err.trim()));
@@ -248,9 +248,48 @@ pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_w: u32) -> (u32, u3
     (max_w & !1, (scaled_h + (scaled_h & 1)).max(2))
 }
 
+fn resolve_tool(exe_name: &str) -> PathBuf {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_tool_with_dir(dir.as_deref(), exe_name)
+}
+
+pub fn resolve_tool_with_dir(exe_dir: Option<&Path>, exe_name: &str) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+fn tool_missing_or_err(tool: &str, err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!("{tool} not found next to chiselith.exe or on PATH (required for video)")
+    } else {
+        format!("Failed to run {tool}: {err}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_exe_adjacent_tool_before_path_fallback() {
+        let dir = std::env::temp_dir().join("chiselith_tool_lookup_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let fake_ffmpeg = dir.join("ffmpeg.exe");
+        std::fs::write(&fake_ffmpeg, b"").unwrap();
+        assert_eq!(resolve_tool_with_dir(Some(&dir), "ffmpeg.exe"), fake_ffmpeg);
+        assert_eq!(
+            resolve_tool_with_dir(Some(&dir), "ffprobe.exe"),
+            PathBuf::from("ffprobe.exe")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_ffprobe_dimensions() {
