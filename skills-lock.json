@@ -1,0 +1,40 @@
+{
+  "skills": {
+    "grill-me": {
+      "commit": "de544d8daf3a6da0c6e55fee8b0c136bef0b1b8e",
+      "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
+      "skillPath": "skills/productivity/grill-me/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "grilling": {
+      "commit": "de544d8daf3a6da0c6e55fee8b0c136bef0b1b8e",
+      "computedHash": "d5a97de4772ce8bd340be2870235fe94a0c97ec19cfb33f1d9459d59a9dbbd40",
+      "skillPath": "skills/productivity/grilling/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "rust-binary-record-byte-order": {
+      "commit": "0cf6ea516410b588370dc9c2b85d4378483d7248",
+      "computedHash": "e95e892d49f585f45b37531df56c43e0b05e3bacbf619c6fdf0455559926ca2a",
+      "skillPath": "skills/rust-binary-record-byte-order/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "rust-pro": {
+      "commit": "0cf6ea516410b588370dc9c2b85d4378483d7248",
+      "computedHash": "6236a0ab9a4fd7c5bb9389a7dc818d141bb1ac6caf452d40e57f5e01e57d398f",
+      "skillPath": "skills/rust-pro/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "windows-agent-shell": {
+      "commit": "0cf6ea516410b588370dc9c2b85d4378483d7248",
+      "computedHash": "4f0a058b4d82b29172f366589b73130fee1ca90f0a5a04afdbe253df9cafd83a",
+      "skillPath": "skills/windows-agent-shell/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

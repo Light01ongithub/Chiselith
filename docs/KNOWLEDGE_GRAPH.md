@@ -1,0 +1,44 @@
+# Knowledge Graph
+
+> **Maintenance rule**: Keep `[EXISTS]` vs `[PLANNED]` accurate on every modification. Agents should read this file before opening or searching source files.
+
+## 1. Existing Workspace Nodes `[EXISTS]`
+
+| Node ID | Path | Kind | Purpose | Key Symbols / Contents | Outgoing Edges |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `agents_rule` | `AGENTS.md` | Rule | Always-on instructions: KG/context/skills protocol + Ponytail (`full`) | Context/KG/skills rules, Ponytail coding discipline | `references -> project_context`, `references -> knowledge_graph`, `references -> skills_doc`, `references -> skill_ponytail` |
+| `project_context` | `docs/PROJECT_CONTEXT.md` | Doc | Living project spec, stack, env status, mod log | v1 decisions, planned stack, env status | `summarizes -> project_root` |
+| `knowledge_graph` | `docs/KNOWLEDGE_GRAPH.md` | Doc | Structural map of files, modules, symbols, edges | Node & edge tables | `maps -> project_root` |
+| `skills_doc` | `docs/SKILLS.md` | Doc | Registry of project & global skills and when to use each | Workspace & global skill tables | `indexes -> .agents/skills/*`, `indexes -> skill_ponytail` |
+| `skill_grill_me` | `.agents/skills/grill-me/SKILL.md` | Skill | `/grill-me` skill entrypoint | Delegates to `grilling` | `calls -> skill_grilling` |
+| `skill_grilling` | `.agents/skills/grilling/SKILL.md` | Skill | Design-tree interview protocol | Round-based grilling rules | — |
+| `skills_lock` | `skills-lock.json` | Config | Installed workspace skills manifest | `grill-me`, `grilling`, `rust-binary-record-byte-order`, `rust-pro`, `windows-agent-shell` | `tracks -> .agents/skills/*` |
+| `skill_ponytail` | `~/.gemini/config/skills/ponytail/SKILL.md` | Global Skill | Ponytail (`lite`/`full`/`ultra`) minimal-diff coding mode (+ `audit`, `debt`, `gain`, `help`, `review`) | `DietrichGebert/ponytail` 6-skill pack | — |
+| `skill_rust_pro` | `.agents/skills/rust-pro/SKILL.md` | Skill | Rust 1.75+ idioms, safety/FFI invariants, testing & perf guidelines | `rust-pro` (`sickn33/agentic-awesome-skills`) | — |
+| `skill_rust_bytes` | `.agents/skills/rust-binary-record-byte-order/SKILL.md` | Skill | `bytemuck` alignment, fixed-width binary layout & byte-order checks | `rust-binary-record-byte-order` + `references/` | — |
+| `skill_win_shell` | `.agents/skills/windows-agent-shell/SKILL.md` | Skill | Windows PowerShell 5.1 / Git Bash quoting, UTF-8, CRLF & CLI pitfalls | `windows-agent-shell` + `scripts/check_text.py`, `scripts/probe_argv.py` | — |
+
+## 2. Rust Codebase Nodes `[EXISTS]`
+
+| Node ID | Path | Responsibility | Key Symbols | Outgoing Edges |
+| :--- | :--- | :--- | :--- | :--- |
+| `cargo_manifest` | `Cargo.toml`, `Cargo.lock`, `.gitignore`, `build.rs`, `app.manifest`, `app.rc`, `assets/chiselith.ico`, `assets/tray_32.rgba` | Crate manifest, Git ignore rules, & build script embedding Win10/11 `supportedOS`, Common-Controls v6 manifest, and Win32 icon resource (`rc.exe`) | `chiselith` | `configures -> crate_root` |
+| `crate_root` | `src/main.rs` | Win32 message loop (`WaitMessage` + `SetTimer`), `--pick-file` mode, single-instance check, display/Explorer resilience recovery, runtime logging, static-frame disposal | `EngineState`, `EngineState::init`, `EngineState::try_recover_hosts`, `apply_media_and_render`, `app_data_dir`, `log_runtime`, `report_fatal`, `is_video_path`, `main` | `owns -> win32`, `owns -> media`, `owns -> render`, `owns -> ui`, `owns -> config` |
+| `config` | `src/config.rs` | Load/save & clamp settings in `%APPDATA%\chiselith\config.json` | `AppConfig`, `ColorMode`, `FitMode`, `Rotation` | `persists_to -> %APPDATA%` |
+| `win32` | `src/win32.rs` | `Progman`/`WorkerW` discovery (Win10 + Win11 24H2/26H2+ behind `DefView`), D3D11 + DirectComposition (`IDCompositionTarget` + `CreateSwapChainForComposition`) hosts, `ResilienceWatcher` (`WM_DISPLAYCHANGE` + `TaskbarCreated`), `EmptyWorkingSet`, single-instance mutex, fullscreen/lock guard, `HKCU\...\Run` startup registration, `Ctrl+C` handler | `MonitorRect`, `DcompHostSet`, `MonitorSurfaceHost`, `ResilienceWatcher`, `ResilienceEvents`, `SingleInstanceGuard`, `acquire_single_instance`, `create_monitor_hosts`, `trim_working_set`, `should_auto_pause`, `format_startup_command`, `is_startup_enabled`, `set_startup_enabled`, `install_ctrl_c_handler`, `ctrl_c_requested`, `show_error_box` | `hosts -> render`, `pauses -> media` |
+| `media` | `src/media.rs` | Static image decode (`image` crate) + `ffprobe`/`ffmpeg.exe` background RGBA frame pipe (max width 640px) | `FrameBuffer`, `MediaPlayer`, `parse_ffprobe_dimensions`, `compute_scaled_dimensions` | `spawns -> ffmpeg.exe`, `feeds -> render` |
+| `render` | `src/render.rs` | CPU ASCII rasterizer (`fontdue` `GlyphCache`) uploading BGRA pixels to `DcompHostSet` swapchains | `AsciiRenderer`, `GlyphCache`, `build_glyph_cache`, `render_ascii_buffer` | `renders_to -> win32` |
+| `ui` | `src/ui.rs` | System tray icon/menu (`tray-icon`) & double-buffered custom-painted dark Win32 Settings UI (`DwmSetWindowAttribute` dark chrome, embedded icon + `Enter`/`Esc` shortcuts, 6 rounded cards, segmented pills, `ChooseColorW` color swatches, `Standard`/`Dense`/`Blocks`/`Custom` ramp presets + dark `EDIT` control, custom draggable sliders, `Auto-pause` & `Start with Windows` toggles, **Apply Settings**, `--pick-file` child `GetOpenFileNameW`) | `TrayController`, `TrayAction`, `SettingsWindow`, `SettingsWindow::set_monitor_count`, `UiEvent`, `drain_ui_events`, `run_file_picker_and_print`, `UiLayout`, `HitTarget`, `RampPreset` | `mutates -> config`, `uses -> win32` |
+
+## 3. Core Dataflow Graph `[EXISTS]`
+
+```text
+[ui (TrayController + Win32 Settings + --pick-file)] --(media path + settings)--> [config (%APPDATA%)]
+         |                                                                                |
+         v                                                                                v
+[media (image / ffmpeg.exe 640px)] --(RGBA FrameBuffer)--> [render (CPU fontdue glyph cache -> BGRA)]
+                                                                  |
+[win32 (should_auto_pause)] --(pause/resume)----------------------+
+                                                                  v
+                                                    [win32 (D3D11 + DirectComposition Progman hosts)]
+```

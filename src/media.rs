@@ -1,0 +1,312 @@
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct FrameBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub struct MediaPlayer {
+    latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    child: Arc<Mutex<Option<Child>>>,
+    pub is_video: bool,
+    pub error: Option<String>,
+}
+
+impl MediaPlayer {
+    pub fn empty() -> Self {
+        Self {
+            latest_frame: Arc::new(Mutex::new(None)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            child: Arc::new(Mutex::new(None)),
+            is_video: false,
+            error: None,
+        }
+    }
+
+    pub fn open(path: &Path, fps_cap: u32) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+            match load_static_image(path) {
+                Ok(frame) => {
+                    let slot = Arc::new(Mutex::new(Some(frame)));
+                    return Self {
+                        latest_frame: slot,
+                        stop_flag: Arc::new(AtomicBool::new(false)),
+                        worker: None,
+                        child: Arc::new(Mutex::new(None)),
+                        is_video: false,
+                        error: None,
+                    };
+                }
+                Err(err) => {
+                    let mut player = Self::empty();
+                    player.error = Some(err);
+                    return player;
+                }
+            }
+        }
+
+        match spawn_video_stream(path, fps_cap) {
+            Ok(player) => player,
+            Err(err) => {
+                let mut player = Self::empty();
+                player.error = Some(err);
+                player
+            }
+        }
+    }
+
+    pub fn take_latest_frame(&self) -> Option<FrameBuffer> {
+        self.latest_frame.lock().ok()?.take()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MediaPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn load_static_image(path: &Path) -> Result<FrameBuffer, String> {
+    let img = image::open(path).map_err(|e| format!("Image load failed: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(FrameBuffer {
+        width: width.max(1),
+        height: height.max(1),
+        rgba: rgba.into_raw(),
+    })
+}
+
+fn spawn_video_stream(path: &Path, fps_cap: u32) -> Result<MediaPlayer, String> {
+    let (src_w, src_h) = probe_video_dimensions(path)?;
+    // 640px wide keeps ffmpeg pipe frames ~1 MB while still oversampling ASCII cells.
+    let (out_w, out_h) = compute_scaled_dimensions(src_w, src_h, 640);
+    let vf = format!("fps={},scale={}:{}", fps_cap.clamp(5, 60), out_w, out_h);
+
+    let mut cmd = Command::new("ffmpeg");
+    // -re paces decode to real-time 1x speed so the pipe thread doesn't spin at 100% CPU.
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-re",
+        "-stream_loop",
+        "-1",
+        "-i",
+    ])
+    .arg(path)
+        .args(["-an", "-vf", &vf, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg.exe: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg stdout was not piped".to_string())?;
+
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_for_thread = Arc::clone(&child_slot);
+    let latest_frame = Arc::new(Mutex::new(None));
+    let frame_slot = Arc::clone(&latest_frame);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_flag);
+
+    let byte_len = (out_w as usize) * (out_h as usize) * 4;
+    let worker = thread::spawn(move || {
+        let mut buf = vec![0u8; byte_len];
+        while !stop_for_thread.load(Ordering::Relaxed) {
+            if stdout.read_exact(&mut buf).is_err() {
+                break;
+            }
+            if let Ok(mut guard) = frame_slot.lock() {
+                *guard = Some(FrameBuffer {
+                    width: out_w,
+                    height: out_h,
+                    rgba: buf.clone(),
+                });
+            }
+        }
+        if let Ok(mut guard) = child_for_thread.lock() {
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+        }
+    });
+
+    Ok(MediaPlayer {
+        latest_frame,
+        stop_flag,
+        worker: Some(worker),
+        child: child_slot,
+        is_video: true,
+        error: None,
+    })
+}
+
+fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0:s=x",
+    ])
+    .arg(path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run ffprobe.exe: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ffprobe error: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ffprobe_dimensions(&text)
+}
+
+pub fn parse_ffprobe_dimensions(text: &str) -> Result<(u32, u32), String> {
+    let first_line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| "ffprobe returned empty output".to_string())?;
+    let (w_str, h_str) = first_line
+        .trim()
+        .split_once('x')
+        .ok_or_else(|| format!("Unexpected ffprobe output: {first_line}"))?;
+    let w: u32 = w_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid video width: {w_str}"))?;
+    let h: u32 = h_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid video height: {h_str}"))?;
+    if w == 0 || h == 0 {
+        return Err("Video reported zero dimensions".to_string());
+    }
+    Ok((w, h))
+}
+
+pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
+    if src_w <= max_w {
+        return ((src_w.max(2)) & !1, (src_h.max(2)) & !1);
+    }
+    let scaled_h = ((src_h as u64 * max_w as u64) / src_w as u64).max(2) as u32;
+    (max_w & !1, (scaled_h + (scaled_h & 1)).max(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ffprobe_dimensions() {
+        assert_eq!(parse_ffprobe_dimensions("1920x1080\r\n").unwrap(), (1920, 1080));
+        assert!(parse_ffprobe_dimensions("0x1080").is_err());
+        assert!(parse_ffprobe_dimensions("invalid").is_err());
+    }
+
+    #[test]
+    fn scales_4k_down_keeping_even_dims() {
+        assert_eq!(compute_scaled_dimensions(3840, 2160, 1280), (1280, 720));
+        assert_eq!(compute_scaled_dimensions(801, 601, 1280), (800, 600));
+    }
+
+    #[test]
+    #[ignore = "requires local ffmpeg.exe / ffprobe.exe in PATH"]
+    fn streams_mp4_frames_and_stops_cleanly() {
+        let mp4 = std::env::temp_dir().join("chiselith_live_test.mp4");
+        let gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=30",
+                "-t",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&mp4)
+            .status()
+            .expect("ffmpeg test clip generation");
+        assert!(gen.success());
+
+        let mut player = MediaPlayer::open(&mp4, 30);
+        assert!(player.is_video, "expected video stream: {:?}", player.error);
+        assert!(player.error.is_none(), "unexpected error: {:?}", player.error);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut got = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(frame) = player.take_latest_frame() {
+                got = Some(frame);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let frame = got.expect("timed out waiting for ffmpeg RGBA frame");
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert_eq!(frame.rgba.len(), 640 * 360 * 4);
+
+        player.stop();
+        let _ = std::fs::remove_file(&mp4);
+    }
+}
