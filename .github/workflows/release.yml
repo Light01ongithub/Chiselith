@@ -48,14 +48,26 @@ jobs:
 
       - name: Download private FFmpeg essentials bundle
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path dist, ff_tmp | Out-Null
           Copy-Item target\release\chiselith.exe dist\chiselith.exe
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ff_tmp\ffmpeg.zip
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "chiselith-release" }
+          $assetUrl = $null
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest" -Headers $headers
+            $assetUrl = ($rel.assets | Where-Object { $_.name -match 'essentials_build\.zip$' } | Select-Object -First 1 -ExpandProperty browser_download_url)
+          } catch { }
+          if (-not $assetUrl) {
+            $assetUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          }
+          curl.exe -fsSL --retry 3 -o ff_tmp\ffmpeg.zip $assetUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download FFmpeg bundle from $assetUrl" }
           Expand-Archive -Path ff_tmp\ffmpeg.zip -DestinationPath ff_tmp\extracted -Force
           $ffmpeg = Get-ChildItem ff_tmp\extracted -Filter ffmpeg.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
           $ffprobe = Get-ChildItem ff_tmp\extracted -Filter ffprobe.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
-          $license = Get-ChildItem ff_tmp\extracted -Filter LICENSE -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $license = Get-ChildItem ff_tmp\extracted -Filter LICENSE* -Recurse | Select-Object -First 1 -ExpandProperty FullName
           if (-not $ffmpeg -or -not $ffprobe) { throw "FFmpeg binaries missing from archive" }
           Copy-Item $ffmpeg dist\ffmpeg.exe
           Copy-Item $ffprobe dist\ffprobe.exe
