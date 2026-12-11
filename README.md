@@ -82,18 +82,23 @@ cargo build --release
    - **Ramp Type**: Choose a built-in density ramp (**Standard**, **Dense**, **Blocks**) or select **Custom** to type your own ordered dark-to-bright characters in **Character Ramp**.
 
 4. **Adjustments**
-   - **Cell Size** (`4–48 px`): Controls ASCII grid resolution (smaller = sharper detail, larger = classic chunky characters).
+   - **Cell Size** (`2–48 px`): Controls ASCII grid resolution (smaller = sharper detail down to `2px`, larger = classic chunky characters).
    - **Brightness** (`-0.50` to `+0.50`): Shifts luminance before character selection.
    - **Contrast** (`0.20x` to `3.00x`): Boosts or softens tonal separation.
    - **Video FPS** (`5–60 fps`): Caps playback frame rate for video wallpapers.
+   - *Live Preview*: Changes preview onto your desktop right away (on slider release or button click) without overwriting saved settings until you click **Apply Settings**. Closing without applying reverts back to your saved wallpaper.
 
 5. **Display & Layout**
    - **Fit Mode**: **Cover** (fill screen, crop overflow), **Contain** (letterbox entire frame), or **Stretch**.
    - **Rotation**: Rotate vertical phone images/videos (`0°`, `90°`, `180°`, `270°`) to fit landscape or portrait monitors.
 
 6. **Preferences & Settings**
-   - **Auto-pause on fullscreen app or lock**: Pauses video decoding (`ffmpeg.exe`) and rendering when playing fullscreen games, watching fullscreen media, or locking Windows.
+   - **Auto-pause on fullscreen app or lock**: Pauses video decoding (`ffmpeg.exe`) when playing fullscreen games, watching fullscreen media, or locking Windows—and resumes from where the video left off.
    - **Start with Windows (minimized in tray)**: Toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Chiselith` so your wallpaper restores silently on sign-in.
+
+7. **History Tab (`Settings | History`)**
+   - Automatically records applied images and videos (along with their color/cell/rotation settings) in `%APPDATA%\chiselith\history.json`.
+   - Click any saved item to switch back to it in one click, or use checkboxes + **Delete** / **`×`** / **Clear** to selectively remove sensitive entries anytime (only removes from Chiselith history—never deletes your source files).
 
 ### Action Buttons & Shortcuts
 | Action | Effect |
@@ -107,7 +112,7 @@ cargo build --release
 
 ## Configuration & Logs
 
-- **Settings File**: `%APPDATA%\chiselith\config.json`
+- **Settings & History Files**: `%APPDATA%\chiselith\config.json` and `%APPDATA%\chiselith\history.json`
 - **Diagnostics**: `%APPDATA%\chiselith\runtime.log` and `%APPDATA%\chiselith\error.log`
 
 ---

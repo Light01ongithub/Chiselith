@@ -59,7 +59,7 @@ impl AsciiRenderer {
 }
 
 fn cell_dims(cell_size: f32) -> (u32, u32) {
-    let w = (cell_size.round() as u32).clamp(4, 48);
+    let w = (cell_size.round() as u32).clamp(2, 48);
     let h = ((w as f32 * 1.75).round() as u32).max(w);
     (w, h)
 }
@@ -96,7 +96,7 @@ fn build_glyph_cache_with_font(
         chars = " .:-=+*#%@".chars().collect();
     }
 
-    let font_px = (cell_h as f32 * 0.78).max(6.0);
+    let font_px = (cell_h as f32 * 0.78).max(3.5);
     let mut glyphs = Vec::with_capacity(chars.len());
     for (idx, ch) in chars.iter().enumerate() {
         let mut cell = vec![0u8; (cell_w * cell_h) as usize];
@@ -340,5 +340,33 @@ mod tests {
         // Left cell (x=1, y=2) came from bottom white pixel; right cell (x=5, y=2) is black.
         assert_eq!(dst[2 * 8 + 1], 0xFFFF_FFFF);
         assert_eq!(dst[2 * 8 + 5], 0xFF00_0000);
+    }
+
+    #[test]
+    fn cell_dims_supports_two_pixel_minimum() {
+        assert_eq!(cell_dims(2.0), (2, 4));
+        assert_eq!(cell_dims(0.5), (2, 4));
+    }
+
+    #[test]
+    fn two_pixel_glyph_cache_and_1080p_render_preserve_tonal_range() {
+        let cache = build_glyph_cache(" .:-=+*#%@", 2.0);
+        assert_eq!((cache.cell_w, cache.cell_h), (2, 4));
+        let sum = |idx: usize| -> u32 { cache.glyphs[idx].iter().map(|&b| b as u32).sum() };
+        assert_eq!(sum(0), 0); // space stays empty
+        assert!(sum(9) > sum(2)); // '@' has higher density than ':' even at 2x4px
+
+        let frame = FrameBuffer {
+            width: 320,
+            height: 180,
+            rgba: vec![200; 320 * 180 * 4],
+        };
+        let cfg = AppConfig {
+            cell_size: 2.0,
+            ..Default::default()
+        };
+        let mut dst = vec![0u32; 1920 * 1080];
+        render_ascii_buffer(&frame, &cfg, &cache, 1920, 1080, &mut dst);
+        assert!(dst.iter().any(|&px| px != 0));
     }
 }

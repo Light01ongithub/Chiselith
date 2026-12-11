@@ -6,7 +6,7 @@ mod render;
 mod ui;
 mod win32;
 
-use config::AppConfig;
+use config::{AppConfig, WallpaperHistory};
 use media::{FrameBuffer, MediaPlayer};
 use render::AsciiRenderer;
 use std::path::Path;
@@ -19,14 +19,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 struct EngineState {
-    config: AppConfig,
+    saved_config: AppConfig,
+    active_config: AppConfig,
+    history: WallpaperHistory,
     hosts: DcompHostSet,
     renderer: AsciiRenderer,
     player: MediaPlayer,
+    preview_frame: Option<FrameBuffer>,
     tray: TrayController,
     watcher: ResilienceWatcher,
     settings: Option<SettingsWindow>,
     auto_paused: bool,
+    video_elapsed_secs: f64,
+    video_started_at: Option<Instant>,
     pending_host_rebuild: bool,
     pending_tray_refresh: bool,
     last_guard_check: Instant,
@@ -36,6 +41,7 @@ struct EngineState {
 impl EngineState {
     fn init(start_minimized: bool) -> Result<Self, String> {
         let config = AppConfig::load_default();
+        let history = WallpaperHistory::load_default();
         let (mut hosts, host_summary) = win32::create_monitor_hosts()?;
         log_runtime(&format!("hosts: {host_summary}"));
         let mut renderer = AsciiRenderer::new(&config);
@@ -51,15 +57,22 @@ impl EngineState {
             None => MediaPlayer::empty(),
         };
 
-        if let Some(frame) = player.take_latest_frame() {
-            renderer.render_to_hosts(&frame, &config, &mut hosts, player.is_video);
+        let frame_opt = player.take_latest_frame();
+        if let Some(frame) = &frame_opt {
+            renderer.render_to_hosts(frame, &config, &mut hosts, player.is_video || !start_minimized);
         } else {
             let placeholder = default_placeholder_frame();
-            renderer.render_to_hosts(&placeholder, &config, &mut hosts, false);
+            renderer.render_to_hosts(&placeholder, &config, &mut hosts, !start_minimized);
         }
+        let preview_frame = if !start_minimized && !player.is_video {
+            frame_opt
+        } else {
+            None
+        };
         if !player.is_video {
             player.stop();
         }
+        let video_started_at = (player.is_video && player.error.is_none()).then(Instant::now);
 
         let settings = if start_minimized {
             None
@@ -68,6 +81,7 @@ impl EngineState {
                 &config,
                 hosts.hosts.len(),
                 player.error.as_deref(),
+                &history,
             )?)
         };
         let watcher = ResilienceWatcher::new();
@@ -75,19 +89,36 @@ impl EngineState {
         win32::trim_working_set();
         let now = Instant::now();
         Ok(Self {
-            config,
+            saved_config: config.clone(),
+            active_config: config,
+            history,
             hosts,
             renderer,
             player,
+            preview_frame,
             tray,
             watcher,
             settings,
             auto_paused: false,
+            video_elapsed_secs: 0.0,
+            video_started_at,
             pending_host_rebuild: false,
             pending_tray_refresh: false,
             last_guard_check: now,
             next_frame_at: now,
         })
+    }
+
+    fn record_video_progress_and_stop(&mut self) {
+        if let Some(started) = self.video_started_at.take() {
+            let mut total = self.video_elapsed_secs + started.elapsed().as_secs_f64();
+            if let Some(dur) = self.player.duration_secs.filter(|&d| d > 0.5) {
+                total %= dur;
+            }
+            self.video_elapsed_secs = total;
+        }
+        self.player.stop();
+        self.player = MediaPlayer::empty();
     }
 
     fn try_recover_hosts(&mut self) {
@@ -112,7 +143,7 @@ impl EngineState {
                     if let Some(s) = &self.settings {
                         s.set_monitor_count(self.hosts.hosts.len());
                     }
-                    self.apply_media_and_render();
+                    self.apply_media_and_render(false);
                 }
                 Err(err) => {
                     log_runtime(&format!("host rebuild pending: {err}"));
@@ -121,35 +152,101 @@ impl EngineState {
         }
     }
 
-    fn apply_media_and_render(&mut self) {
-        self.player.stop();
-        self.player = match &self.config.media_path {
+    fn apply_media_and_render(&mut self, update_status: bool) {
+        let keep_preview = self.settings.is_some();
+        let prev_is_video = self.player.is_video;
+        if prev_is_video {
+            self.record_video_progress_and_stop();
+        } else {
+            self.player.stop();
+        }
+
+        self.player = match &self.active_config.media_path {
             Some(path) if !self.auto_paused || !is_video_path(path) => {
-                MediaPlayer::open(path, self.config.fps_cap)
+                if is_video_path(path) {
+                    MediaPlayer::open_at(path, self.active_config.fps_cap, self.video_elapsed_secs)
+                } else {
+                    MediaPlayer::open(path, self.active_config.fps_cap)
+                }
             }
             _ => MediaPlayer::empty(),
         };
-
-        if let Some(frame) = self.player.take_latest_frame() {
-            self.renderer
-                .render_to_hosts(&frame, &self.config, &mut self.hosts, self.player.is_video);
-        } else if self.config.media_path.is_none() {
-            let placeholder = default_placeholder_frame();
-            self.renderer
-                .render_to_hosts(&placeholder, &self.config, &mut self.hosts, false);
+        if self.player.is_video && self.player.error.is_none() {
+            self.video_started_at = Some(Instant::now());
+        } else {
+            self.video_started_at = None;
         }
 
-        if let Some(s) = &self.settings {
-            let msg = if let Some(err) = &self.player.error {
-                format!("Error: {err}")
-            } else if self.config.media_path.is_some() {
-                "Applied to desktop".to_string()
-            } else {
-                "Cleared".to_string()
-            };
-            s.set_status(&msg);
+        let frame_opt = self.player.take_latest_frame();
+        if let Some(frame) = &frame_opt {
+            self.renderer.render_to_hosts(
+                frame,
+                &self.active_config,
+                &mut self.hosts,
+                self.player.is_video || keep_preview,
+            );
+            if keep_preview {
+                self.preview_frame = frame_opt;
+            }
+        } else if self.active_config.media_path.is_none() {
+            self.preview_frame = None;
+            let placeholder = default_placeholder_frame();
+            self.renderer.render_to_hosts(
+                &placeholder,
+                &self.active_config,
+                &mut self.hosts,
+                keep_preview,
+            );
+        }
+        if !self.player.is_video {
+            self.player.stop();
+        }
+
+        if update_status {
+            if let Some(s) = &self.settings {
+                let msg = if let Some(err) = &self.player.error {
+                    format!("Error: {err}")
+                } else if self.active_config.media_path.is_some() {
+                    "Applied to desktop".to_string()
+                } else {
+                    "Cleared".to_string()
+                };
+                s.set_status(&msg);
+            }
         }
         win32::trim_working_set();
+    }
+
+    fn preview_config(&mut self, cfg: AppConfig) {
+        let same_media = self.active_config.media_path == cfg.media_path;
+        let same_fps = self.active_config.fps_cap == cfg.fps_cap;
+        self.active_config = cfg;
+
+        if !same_media {
+            self.video_elapsed_secs = 0.0;
+            self.video_started_at = None;
+            self.preview_frame = None;
+            self.apply_media_and_render(false);
+            return;
+        }
+
+        if let Some(frame) = &self.preview_frame {
+            self.renderer
+                .render_to_hosts(frame, &self.active_config, &mut self.hosts, true);
+        } else if self.active_config.media_path.is_none() {
+            let placeholder = default_placeholder_frame();
+            self.renderer.render_to_hosts(
+                &placeholder,
+                &self.active_config,
+                &mut self.hosts,
+                true,
+            );
+        }
+
+        if self.player.is_video && !same_fps && !self.auto_paused {
+            self.record_video_progress_and_stop();
+            self.apply_media_and_render(false);
+        }
     }
 }
 
@@ -243,7 +340,7 @@ fn main() {
 
     let desired_timer_ms = |s: &EngineState| -> u32 {
         if !s.auto_paused && s.player.is_video {
-            (1000 / s.config.fps_cap.max(5)).clamp(16, 100)
+            (1000 / s.active_config.fps_cap.max(5)).clamp(16, 100)
         } else {
             200
         }
@@ -282,11 +379,18 @@ fn main() {
                 if let Some(s) = &state.settings {
                     s.focus();
                 } else if let Ok(s) = SettingsWindow::open(
-                    &state.config,
+                    &state.saved_config,
                     state.hosts.hosts.len(),
                     state.player.error.as_deref(),
+                    &state.history,
                 ) {
                     state.settings = Some(s);
+                    if let Some(p) = &state.saved_config.media_path {
+                        if !is_video_path(p) && state.preview_frame.is_none() {
+                            let tmp = MediaPlayer::open(p, state.saved_config.fps_cap);
+                            state.preview_frame = tmp.take_latest_frame();
+                        }
+                    }
                 }
             }
             TrayAction::Quit => {
@@ -298,14 +402,77 @@ fn main() {
 
         for ev in ui::drain_ui_events() {
             match ev {
+                UiEvent::Preview(new_cfg) => {
+                    state.preview_config(*new_cfg);
+                }
                 UiEvent::Apply(new_cfg) => {
-                    state.config = *new_cfg;
-                    let _ = state.config.save_default();
-                    state.apply_media_and_render();
+                    let media_changed = state.saved_config.media_path != new_cfg.media_path;
+                    state.saved_config = *new_cfg;
+                    let _ = state.saved_config.save_default();
+                    if media_changed {
+                        state.video_elapsed_secs = 0.0;
+                        state.video_started_at = None;
+                        state.preview_frame = None;
+                    }
+                    let same_live = state.active_config == state.saved_config
+                        && (!state.player.is_video || state.video_started_at.is_some());
+                    state.active_config = state.saved_config.clone();
+                    if same_live && (state.preview_frame.is_some() || state.player.is_video) {
+                        if let Some(s) = &state.settings {
+                            let msg = if let Some(err) = &state.player.error {
+                                format!("Error: {err}")
+                            } else if state.active_config.media_path.is_some() {
+                                "Applied to desktop".to_string()
+                            } else {
+                                "Cleared".to_string()
+                            };
+                            s.set_status(&msg);
+                        }
+                    } else {
+                        state.apply_media_and_render(true);
+                    }
+                    if state.player.error.is_none() {
+                        if let Some(path) = &state.saved_config.media_path {
+                            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                            state
+                                .history
+                                .record(&state.saved_config, is_video_path(path), size);
+                            let _ = state.history.save_default();
+                            if let Some(s) = &state.settings {
+                                s.set_history(&state.history);
+                            }
+                        }
+                    }
+                }
+                UiEvent::DeleteHistory(indices) => {
+                    state.history.delete_indices(&indices);
+                    let _ = state.history.save_default();
+                    if let Some(s) = &state.settings {
+                        s.set_history(&state.history);
+                    }
+                }
+                UiEvent::ClearHistory => {
+                    state.history.clear();
+                    let _ = state.history.save_default();
+                    if let Some(s) = &state.settings {
+                        s.set_history(&state.history);
+                    }
                 }
                 UiEvent::CloseWindow => {
                     state.settings = None;
-                    win32::trim_working_set();
+                    state.preview_frame = None;
+                    if state.active_config != state.saved_config {
+                        let media_changed =
+                            state.active_config.media_path != state.saved_config.media_path;
+                        state.active_config = state.saved_config.clone();
+                        if media_changed {
+                            state.video_elapsed_secs = 0.0;
+                            state.video_started_at = None;
+                        }
+                        state.apply_media_and_render(false);
+                    } else {
+                        win32::trim_working_set();
+                    }
                 }
                 UiEvent::Quit => {
                     state.player.stop();
@@ -343,7 +510,7 @@ fn main() {
                 state.try_recover_hosts();
             }
 
-            let new_auto = if state.config.auto_pause {
+            let new_auto = if state.active_config.auto_pause {
                 let settings_hwnd = state.settings.as_ref().map(|s| s.hwnd_raw());
                 win32::should_auto_pause(settings_hwnd)
             } else {
@@ -352,9 +519,9 @@ fn main() {
 
             if new_auto != state.auto_paused {
                 state.auto_paused = new_auto;
-                if let Some(p) = &state.config.media_path {
+                if let Some(p) = &state.active_config.media_path {
                     if is_video_path(p) {
-                        state.apply_media_and_render();
+                        state.apply_media_and_render(false);
                     }
                 }
             }
@@ -362,11 +529,15 @@ fn main() {
 
         if !state.auto_paused && state.player.is_video && now >= state.next_frame_at {
             if let Some(frame) = state.player.take_latest_frame() {
+                let keep_preview = state.settings.is_some();
                 state
                     .renderer
-                    .render_to_hosts(&frame, &state.config, &mut state.hosts, true);
+                    .render_to_hosts(&frame, &state.active_config, &mut state.hosts, true);
+                if keep_preview {
+                    state.preview_frame = Some(frame);
+                }
                 let interval =
-                    Duration::from_secs_f64(1.0 / state.config.fps_cap.max(5) as f64);
+                    Duration::from_secs_f64(1.0 / state.active_config.fps_cap.max(5) as f64);
                 state.next_frame_at = now + interval;
             }
         }
