@@ -14,14 +14,14 @@
 
 ---
 
-## Visual Samples
+## Real Output Samples
 
-<div align="center">
-  <img src="docs/media/ascii-samples.png" alt="Chiselith ASCII Rendering Samples: Original, True Color, Monochrome" width="100%" />
-</div>
+| Original Image | True Color ASCII | Monochrome ASCII |
+| :---: | :---: | :---: |
+| <img src="docs/media/sample-original.jpg" alt="Original Wallpaper Input" width="100%" /> | <img src="docs/media/sample-truecolor.jpg" alt="Chiselith True Color Desktop Output" width="100%" /> | <img src="docs/media/sample-monochrome.jpg" alt="Chiselith Monochrome Desktop Output" width="100%" /> |
 
 - **True Color**: Preserves per-cell RGB colors from your image or video while mapping luminance to ASCII density.
-- **Monochrome**: Renders crisp terminal-style palettes using your chosen **Glyph Color** (default `#2DFF72`) and **Background** (`#070A0C`).
+- **Monochrome**: Renders crisp single-tone palettes using your chosen **Glyph Color** and **Background** (including grayscale, phosphor green `#2DFF72`, or custom themes).
 
 ---
 
