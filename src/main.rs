@@ -202,16 +202,17 @@ impl EngineState {
             self.player.stop();
         }
 
-        if update_status {
-            if let Some(s) = &self.settings {
-                let msg = if let Some(err) = &self.player.error {
-                    format!("Error: {err}")
+        if let Some(s) = &self.settings {
+            s.set_media_error(self.player.error.as_deref());
+            if update_status {
+                let msg = if self.player.error.is_some() {
+                    "Media error"
                 } else if self.active_config.media_path.is_some() {
-                    "Applied to desktop".to_string()
+                    "Applied to desktop"
                 } else {
-                    "Cleared".to_string()
+                    "Cleared"
                 };
-                s.set_status(&msg);
+                s.set_status(msg);
             }
         }
         win32::trim_working_set();
@@ -260,7 +261,7 @@ fn default_placeholder_frame() -> FrameBuffer {
     }
 }
 
-fn is_video_path(path: &Path) -> bool {
+pub fn is_video_path(path: &Path) -> bool {
     !matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -419,14 +420,15 @@ fn main() {
                     state.active_config = state.saved_config.clone();
                     if same_live && (state.preview_frame.is_some() || state.player.is_video) {
                         if let Some(s) = &state.settings {
-                            let msg = if let Some(err) = &state.player.error {
-                                format!("Error: {err}")
+                            s.set_media_error(state.player.error.as_deref());
+                            let msg = if state.player.error.is_some() {
+                                "Media error"
                             } else if state.active_config.media_path.is_some() {
-                                "Applied to desktop".to_string()
+                                "Applied to desktop"
                             } else {
-                                "Cleared".to_string()
+                                "Cleared"
                             };
-                            s.set_status(&msg);
+                            s.set_status(msg);
                         }
                     } else {
                         state.apply_media_and_render(true);

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::PCWSTR;
@@ -18,12 +19,12 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, InvalidateRect, LineTo, MoveToEx, PtInRect, ReleaseDC, RoundRect,
-    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, LOGPIXELSX, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_NULL, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDeviceCaps, GetStockObject, InvalidateRect, LineTo, MoveToEx, PtInRect, ReleaseDC,
+    RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, LOGPIXELSX, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -31,24 +32,25 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
     GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
-    GWLP_WNDPROC, HCURSOR, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
+    GWLP_USERDATA, GWLP_WNDPROC, HCURSOR, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WM_MOUSEWHEEL: u32 = 0x020A;
-const HIST_PAGE_ROWS: usize = 9;
+const HIST_PAGE_ROWS: usize = 8;
 
 const RAMP_STANDARD: &str = " .:-=+*#%@";
 const RAMP_DENSE: &str =
@@ -58,7 +60,7 @@ const RAMP_BLOCKS: &str = " \u{2591}\u{2592}\u{2593}\u{2588}";
 const ID_RAMP_EDIT: usize = 201;
 
 const CLIENT_W: i32 = 480;
-const CLIENT_H: i32 = 752;
+const CLIENT_H: i32 = 632;
 
 // Dark theme palette matching mockup (#161A20 base, #1D222A cards, #2BB3F3 sky-blue, #22E568 apply)
 const C_BG: COLORREF = cr(22, 26, 32);
@@ -71,6 +73,7 @@ const C_BTN_HOVER: COLORREF = cr(44, 52, 65);
 const C_BTN_BORDER: COLORREF = cr(54, 63, 78);
 const C_ACCENT: COLORREF = cr(43, 179, 243);
 const C_ACCENT_LIGHT: COLORREF = cr(105, 206, 250);
+const C_ACCENT_TEXT: COLORREF = cr(6, 19, 29);
 const C_APPLY: COLORREF = cr(34, 229, 104);
 const C_APPLY_HOVER: COLORREF = cr(54, 238, 118);
 const C_APPLY_PRESS: COLORREF = cr(27, 199, 88);
@@ -79,7 +82,7 @@ const C_GREEN: COLORREF = cr(48, 232, 110);
 const C_AMBER: COLORREF = cr(245, 158, 11);
 const C_TEXT: COLORREF = cr(234, 240, 247);
 const C_MUTED: COLORREF = cr(150, 162, 178);
-const C_DIM: COLORREF = cr(110, 122, 138);
+const C_DIM: COLORREF = cr(136, 148, 165);
 const C_TRACK: COLORREF = cr(43, 51, 64);
 const C_DIVIDER: COLORREF = cr(38, 45, 56);
 const C_WHITE: COLORREF = cr(248, 250, 252);
@@ -199,6 +202,7 @@ enum HitTarget {
     FgColor,
     BgColor,
     RampPreset(usize),
+    RampEdit,
     Slider(usize),
     FitMode(usize),
     Rotation(usize),
@@ -213,6 +217,8 @@ enum HitTarget {
     HistoryCheck(usize),
     HistoryDeleteOne(usize),
     HistoryLoad(usize),
+    HistoryScroll,
+    HistoryBack,
 }
 
 struct UiLayout {
@@ -254,6 +260,8 @@ struct UiLayout {
     hist_delete_sel: RECT,
     hist_clear_all: RECT,
     hist_list_card: RECT,
+    hist_scroll_track: RECT,
+    hist_scroll_hit: RECT,
     hist_back_btn: RECT,
 }
 
@@ -266,73 +274,75 @@ impl UiLayout {
             right: s(right),
             bottom: s(bottom),
         };
-        let slider_rows = [s(398), s(422), s(446), s(470)];
+        let slider_rows = [s(336), s(357), s(378), s(399)];
         let slider_tracks = slider_rows.map(|y| RECT {
             left: s(142),
-            top: y + s(9),
-            right: s(386),
-            bottom: y + s(13),
+            top: y + s(8),
+            right: s(376),
+            bottom: y + s(12),
         });
         let slider_hits = slider_rows.map(|y| RECT {
             left: s(134),
             top: y,
-            right: s(394),
-            bottom: y + s(22),
+            right: s(382),
+            bottom: y + s(20),
         });
         let slider_vals = slider_rows.map(|y| RECT {
-            left: s(396),
+            left: s(384),
             top: y,
             right: s(452),
-            bottom: y + s(22),
+            bottom: y + s(20),
         });
 
         Self {
             dpi,
-            badge: r(16, 16, 48, 48),
-            title: r(60, 14, 314, 34),
-            subtitle: r(60, 34, 314, 52),
-            tab_seg: r(322, 18, 464, 46),
-            divider_y: s(60),
+            badge: r(16, 10, 46, 40),
+            title: r(56, 8, 314, 26),
+            subtitle: r(56, 26, 314, 42),
+            tab_seg: r(322, 12, 464, 38),
+            divider_y: s(46),
             cards: [
-                r(16, 68, 464, 164),
-                r(16, 172, 464, 262),
-                r(16, 270, 464, 360),
-                r(16, 368, 464, 496),
-                r(16, 504, 464, 594),
-                r(16, 602, 464, 690),
+                r(16, 52, 464, 134),
+                r(16, 140, 464, 219),
+                r(16, 225, 464, 306),
+                r(16, 312, 464, 424),
+                r(16, 430, 464, 511),
+                r(16, 517, 464, 586),
             ],
-            choose_media: r(28, 98, 386, 128),
-            clear_media: r(394, 98, 452, 128),
-            media_pill: r(28, 134, 452, 156),
-            color_seg: r(136, 202, 452, 228),
-            fg_swatch: r(136, 233, 160, 255),
-            fg_hex: r(166, 233, 234, 255),
-            fg_hit: r(136, 233, 234, 255),
-            bg_swatch: r(346, 233, 370, 255),
-            bg_hex: r(376, 233, 452, 255),
-            bg_hit: r(346, 233, 452, 255),
-            ramp_seg: r(136, 300, 452, 326),
-            ramp_frame: r(136, 330, 452, 354),
-            ramp_edit: r(144, 334, 444, 350),
+            choose_media: r(28, 77, 386, 103),
+            clear_media: r(394, 77, 452, 103),
+            media_pill: r(28, 107, 452, 128),
+            color_seg: r(136, 165, 452, 188),
+            fg_swatch: r(136, 192, 160, 213),
+            fg_hex: r(166, 192, 234, 213),
+            fg_hit: r(136, 192, 234, 213),
+            bg_swatch: r(346, 192, 370, 213),
+            bg_hex: r(376, 192, 452, 213),
+            bg_hit: r(346, 192, 452, 213),
+            ramp_seg: r(136, 250, 452, 273),
+            ramp_frame: r(136, 277, 452, 300),
+            ramp_edit: r(144, 281, 444, 297),
             slider_rows,
             slider_tracks,
             slider_hits,
             slider_vals,
-            fit_seg: r(136, 534, 452, 560),
-            rot_seg: r(136, 564, 452, 590),
-            toggle_pill: r(28, 633, 64, 651),
-            toggle_hit: r(28, 629, 340, 655),
-            startup_pill: r(28, 661, 64, 679),
-            startup_hit: r(28, 657, 360, 683),
-            apply_btn: r(16, 702, 272, 738),
-            reset_btn: r(280, 702, 396, 738),
-            quit_btn: r(404, 702, 464, 738),
-            hist_bar: r(16, 68, 464, 110),
-            hist_select_all: r(198, 76, 274, 102),
-            hist_delete_sel: r(280, 76, 384, 102),
-            hist_clear_all: r(390, 76, 454, 102),
-            hist_list_card: r(16, 116, 464, 692),
-            hist_back_btn: r(16, 702, 396, 738),
+            fit_seg: r(136, 455, 452, 478),
+            rot_seg: r(136, 482, 452, 505),
+            toggle_pill: r(28, 542, 64, 560),
+            toggle_hit: r(28, 540, 340, 562),
+            startup_pill: r(28, 564, 64, 582),
+            startup_hit: r(28, 562, 360, 584),
+            apply_btn: r(16, 592, 252, 625),
+            reset_btn: r(260, 592, 370, 625),
+            quit_btn: r(378, 592, 464, 625),
+            hist_bar: r(16, 52, 464, 90),
+            hist_select_all: r(194, 58, 270, 84),
+            hist_delete_sel: r(276, 58, 380, 84),
+            hist_clear_all: r(386, 58, 454, 84),
+            hist_list_card: r(16, 96, 464, 586),
+            hist_scroll_track: r(448, 104, 454, 555),
+            hist_scroll_hit: r(443, 104, 459, 555),
+            hist_back_btn: r(16, 592, 370, 625),
         }
     }
 
@@ -341,12 +351,12 @@ impl UiLayout {
     }
 
     fn hist_row_rects(&self, visible_idx: usize) -> (RECT, RECT, RECT) {
-        let top = self.s(124 + visible_idx as i32 * 60);
+        let top = self.s(104 + visible_idx as i32 * 57);
         let row = RECT {
             left: self.s(26),
             top,
-            right: self.s(454),
-            bottom: top + self.s(54),
+            right: self.s(442),
+            bottom: top + self.s(52),
         };
         let chk = RECT {
             left: row.left + self.s(10),
@@ -410,8 +420,11 @@ impl UiLayout {
                     return Some(HitTarget::HistoryLoad(idx));
                 }
             }
+            if hist_len > HIST_PAGE_ROWS && inside(self.hist_scroll_hit) {
+                return Some(HitTarget::HistoryScroll);
+            }
             if inside(self.hist_back_btn) {
-                return Some(HitTarget::Tab(0));
+                return Some(HitTarget::HistoryBack);
             }
             if inside(self.quit_btn) {
                 return Some(HitTarget::Quit);
@@ -487,6 +500,7 @@ struct WindowState {
     active_start_with_windows: bool,
     monitor_count: usize,
     status_text: String,
+    media_error: Option<String>,
     has_error: bool,
     layout: UiLayout,
     font_title: HFONT,
@@ -502,7 +516,11 @@ struct WindowState {
     custom_mode_pinned: bool,
     hover: Option<HitTarget>,
     pressed: Option<HitTarget>,
+    focused: Option<HitTarget>,
+    keyboard_nav: bool,
     active_slider: Option<usize>,
+    scrolling_history: bool,
+    confirm_clear_until: Option<Instant>,
 }
 
 pub struct SettingsWindow {
@@ -561,10 +579,27 @@ impl SettingsWindow {
         }
         let win_w = win_rc.right - win_rc.left;
         let win_h = win_rc.bottom - win_rc.top;
-        let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let pos_x = ((scr_w - win_w) / 2).max(0);
-        let pos_y = ((scr_h - win_h) / 2).max(0);
+        let mut work = RECT::default();
+        let has_work = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        let work = if has_work && work.right > work.left && work.bottom > work.top {
+            work
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            }
+        };
+        let (pos_x, pos_y) = center_in_work_area(work, win_w, win_h);
 
         let font_title = make_ui_font(layout.s(17), FW_SEMIBOLD.0 as i32, "Segoe UI");
         let font_card = make_ui_font(layout.s(14), FW_SEMIBOLD.0 as i32, "Segoe UI");
@@ -574,7 +609,11 @@ impl SettingsWindow {
         let font_mono = make_ui_font(layout.s(13), FW_NORMAL.0 as i32, "Consolas");
         let edit_bg_brush = unsafe { CreateSolidBrush(C_RECESSED) };
 
-        let status_text = media_error.unwrap_or("Active on Desktop").to_string();
+        let status_text = if media_error.is_some() {
+            "Media error".to_string()
+        } else {
+            "Active on Desktop".to_string()
+        };
         let startup_enabled = crate::win32::is_startup_enabled();
         let state = Box::new(WindowState {
             tab: UiTab::Settings,
@@ -588,6 +627,7 @@ impl SettingsWindow {
             active_start_with_windows: startup_enabled,
             monitor_count,
             status_text,
+            media_error: media_error.map(str::to_string),
             has_error: media_error.is_some(),
             layout,
             font_title,
@@ -603,7 +643,11 @@ impl SettingsWindow {
             custom_mode_pinned: classify_ramp(&active_cfg.char_ramp) == RampPreset::Custom,
             hover: None,
             pressed: None,
+            focused: None,
+            keyboard_nav: false,
             active_slider: None,
+            scrolling_history: false,
+            confirm_clear_until: None,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -658,8 +702,23 @@ impl SettingsWindow {
             st.last_preview_sent = st.draft.clone();
             st.active_start_with_windows = st.start_with_windows;
             st.status_text = text.to_string();
-            st.has_error = text.to_ascii_lowercase().contains("error")
+            st.has_error = st.media_error.is_some()
+                || text.to_ascii_lowercase().contains("error")
                 || text.to_ascii_lowercase().contains("failed");
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn set_media_error(&self, err: Option<&str>) {
+        unsafe {
+            let st = &mut *self.state_ptr;
+            st.media_error = err.map(str::to_string);
+            st.has_error = err.is_some();
+            if err.is_some() {
+                st.status_text = "Media error".to_string();
+            } else if st.status_text == "Media error" {
+                st.status_text = "Active on Desktop".to_string();
+            }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
@@ -800,13 +859,8 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            if vk == VK_RETURN.0 {
-                handle_click(hwnd, st, HitTarget::Apply);
+            if handle_keydown(hwnd, st, vk) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
-                return LRESULT(0);
-            }
-            if vk == VK_ESCAPE.0 {
-                UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::CloseWindow));
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -856,6 +910,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     EN_SETFOCUS => {
                         st.edit_focused = true;
+                        st.focused = Some(HitTarget::RampEdit);
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     EN_KILLFOCUS => {
@@ -872,6 +927,15 @@ unsafe extern "system" fn settings_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(idx) = st.active_slider {
                 update_slider_from_x(st, idx, x);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            if st.scrolling_history {
+                st.history_scroll = scroll_from_y(
+                    st.layout.hist_scroll_track,
+                    y,
+                    st.history.entries.len(),
+                );
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -901,14 +965,27 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            st.keyboard_nav = false;
             let hit =
                 st.layout
                     .hit_test(x, y, st.tab, st.history.entries.len(), st.history_scroll);
+            if hit != Some(HitTarget::HistoryClearAll) {
+                st.confirm_clear_until = None;
+            }
             st.pressed = hit;
             if let Some(HitTarget::Slider(idx)) = hit {
                 st.active_slider = Some(idx);
                 let _ = SetCapture(hwnd);
                 update_slider_from_x(st, idx, x);
+                let _ = SetFocus(Some(hwnd));
+            } else if hit == Some(HitTarget::HistoryScroll) {
+                st.scrolling_history = true;
+                let _ = SetCapture(hwnd);
+                st.history_scroll = scroll_from_y(
+                    st.layout.hist_scroll_track,
+                    y,
+                    st.history.entries.len(),
+                );
                 let _ = SetFocus(Some(hwnd));
             } else if hit.is_some() {
                 let _ = SetFocus(Some(hwnd));
@@ -922,6 +999,10 @@ unsafe extern "system" fn settings_wnd_proc(
             if st.active_slider.take().is_some() {
                 let _ = ReleaseCapture();
                 emit_preview(st);
+            }
+            if st.scrolling_history {
+                st.scrolling_history = false;
+                let _ = ReleaseCapture();
             }
             let pressed = st.pressed.take();
             let hit =
@@ -976,6 +1057,11 @@ unsafe fn switch_tab(st: &mut WindowState, tab: UiTab) {
     st.tab = tab;
     st.hover = None;
     st.pressed = None;
+    st.confirm_clear_until = None;
+    st.scrolling_history = false;
+    if !matches!(st.focused, Some(HitTarget::Tab(_))) {
+        st.focused = None;
+    }
     if !st.ramp_edit.0.is_null() {
         let cmd = if tab == UiTab::Settings {
             SW_SHOW
@@ -990,6 +1076,9 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
     match target {
         HitTarget::Tab(i) => {
             switch_tab(st, if i == 0 { UiTab::Settings } else { UiTab::History });
+        }
+        HitTarget::HistoryBack => {
+            switch_tab(st, UiTab::Settings);
         }
         HitTarget::ChooseMedia => {
             if let Some(path) = spawn_file_picker() {
@@ -1012,6 +1101,8 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
         HitTarget::FgColor => {
             if let Some(rgb) = pick_color_dialog(hwnd, st.draft.fg_color) {
                 st.draft.fg_color = rgb;
+                // F5: picking a glyph color automatically activates Monochrome so changes apply immediately.
+                st.draft.color_mode = ColorMode::Monochrome;
                 emit_preview(st);
             }
         }
@@ -1044,7 +1135,7 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
                 }
             }
         },
-        HitTarget::Slider(_) => {}
+        HitTarget::RampEdit | HitTarget::Slider(_) | HitTarget::HistoryScroll => {}
         HitTarget::FitMode(i) => {
             st.draft.fit_mode = match i {
                 0 => FitMode::Cover,
@@ -1117,7 +1208,15 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
         }
         HitTarget::HistoryClearAll => {
             if !st.history.entries.is_empty() {
-                UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::ClearHistory));
+                let confirmed = st
+                    .confirm_clear_until
+                    .is_some_and(|deadline| Instant::now() < deadline);
+                if confirmed {
+                    st.confirm_clear_until = None;
+                    UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::ClearHistory));
+                } else {
+                    st.confirm_clear_until = Some(Instant::now() + Duration::from_secs(4));
+                }
             }
         }
         HitTarget::HistoryCheck(idx) => {
@@ -1132,14 +1231,16 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
         }
         HitTarget::HistoryLoad(idx) => {
             if let Some(entry) = st.history.entries.get(idx).cloned() {
-                st.draft = entry.config.clone().clamped();
-                st.custom_mode_pinned = classify_ramp(&st.draft.char_ramp) == RampPreset::Custom;
-                let ramp = st.draft.char_ramp.clone();
-                set_ramp_text(st, &ramp);
-                switch_tab(st, UiTab::Settings);
-                let cfg = st.draft.clone();
-                st.last_preview_sent = cfg.clone();
-                UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::Apply(Box::new(cfg))));
+                if entry.path.is_file() {
+                    st.draft = entry.config.clone().clamped();
+                    st.custom_mode_pinned = classify_ramp(&st.draft.char_ramp) == RampPreset::Custom;
+                    let ramp = st.draft.char_ramp.clone();
+                    set_ramp_text(st, &ramp);
+                    switch_tab(st, UiTab::Settings);
+                    let cfg = st.draft.clone();
+                    st.last_preview_sent = cfg.clone();
+                    UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::Apply(Box::new(cfg))));
+                }
             }
         }
     }
@@ -1171,17 +1272,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
     SetBkMode(hdc, TRANSPARENT);
 
     // Header
-    draw_round_rect(hdc, l.badge, l.s(8), C_BTN, C_BTN_BORDER);
-    let badge_font = make_ui_font(l.s(11), FW_BOLD.0 as i32, "Consolas");
-    draw_text(
-        hdc,
-        l.badge,
-        "ASCII",
-        badge_font,
-        C_TEXT,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    let _ = DeleteObject(HGDIOBJ(badge_font.0));
+    draw_brand_badge(hdc, l.badge, l.s(1));
 
     draw_text(
         hdc,
@@ -1200,6 +1291,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         usize::from(st.tab == UiTab::History),
         HitTarget::Tab,
     );
+    draw_focus_ring(hdc, st, HitTarget::Tab(0), l.tab_seg, l.s(6));
     draw_hline(hdc, l.s(16), l.s(464), l.divider_y, C_DIVIDER);
 
     if st.tab == UiTab::History {
@@ -1220,6 +1312,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_BTN
     };
     draw_round_rect(hdc, l.choose_media, l.s(7), choose_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::ChooseMedia, l.choose_media, l.s(7));
     let mut choose_txt = l.choose_media;
     choose_txt.left += l.s(30);
     draw_upload_icon(
@@ -1244,6 +1337,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_BTN
     };
     draw_round_rect(hdc, l.clear_media, l.s(7), clear_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::ClearMedia, l.clear_media, l.s(7));
     draw_text(
         hdc,
         l.clear_media,
@@ -1253,23 +1347,39 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    draw_round_rect(hdc, l.media_pill, l.s(6), C_RECESSED, C_RECESSED_BORDER);
+    let pill_border = if st.media_error.is_some() {
+        C_AMBER
+    } else {
+        C_RECESSED_BORDER
+    };
+    draw_round_rect(hdc, l.media_pill, l.s(6), C_RECESSED, pill_border);
     let mut pill_txt = l.media_pill;
     pill_txt.left += l.s(10);
     pill_txt.right -= l.s(10);
-    let summary = format_media_summary(st.draft.media_path.as_deref());
+    let (pill_label, pill_col) = if let Some(err) = &st.media_error {
+        (format!("Error: {err}"), C_AMBER)
+    } else {
+        (format_media_summary(st.draft.media_path.as_deref()), C_MUTED)
+    };
     draw_text(
         hdc,
         pill_txt,
-        &summary,
+        &pill_label,
         st.font_small,
-        C_MUTED,
+        pill_col,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     // 2. Color & Appearance
     draw_card_title(hdc, st, l.cards[1], "Color & Appearance");
-    draw_row_label(hdc, st, l.s(28), l.color_seg.top, l.s(26), "Color Mode");
+    draw_row_label(
+        hdc,
+        st,
+        l.s(28),
+        l.color_seg.top,
+        l.color_seg.bottom - l.color_seg.top,
+        "Color Mode",
+    );
     let color_idx = usize::from(st.draft.color_mode == ColorMode::Monochrome);
     draw_segmented(
         hdc,
@@ -1279,10 +1389,19 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         color_idx,
         HitTarget::ColorMode,
     );
+    draw_focus_ring(hdc, st, HitTarget::ColorMode(0), l.color_seg, l.s(6));
 
     let fg_dim = st.draft.color_mode == ColorMode::TrueColor;
     let fg_label_col = if fg_dim { C_DIM } else { C_MUTED };
-    draw_row_label_color(hdc, st, l.s(28), l.s(232), l.s(24), "Glyph Color", fg_label_col);
+    draw_row_label_color(
+        hdc,
+        st,
+        l.s(28),
+        l.fg_swatch.top,
+        l.fg_swatch.bottom - l.fg_swatch.top,
+        if fg_dim { "Glyph (Mono)" } else { "Glyph Color" },
+        fg_label_col,
+    );
     draw_round_rect(
         hdc,
         l.fg_swatch,
@@ -1305,16 +1424,24 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
             C_RECESSED_BORDER
         },
     );
+    draw_focus_ring(hdc, st, HitTarget::FgColor, l.fg_hit, l.s(6));
     draw_text(
         hdc,
         l.fg_hex,
         &rgb_hex(st.draft.fg_color),
         st.font_small,
-        if fg_dim { C_MUTED } else { C_TEXT },
+        if fg_dim { C_DIM } else { C_TEXT },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    draw_row_label(hdc, st, l.s(250), l.s(232), l.s(24), "Background");
+    draw_row_label(
+        hdc,
+        st,
+        l.s(250),
+        l.bg_swatch.top,
+        l.bg_swatch.bottom - l.bg_swatch.top,
+        "Background",
+    );
     draw_round_rect(
         hdc,
         l.bg_swatch,
@@ -1337,6 +1464,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
             C_RECESSED_BORDER
         },
     );
+    draw_focus_ring(hdc, st, HitTarget::BgColor, l.bg_hit, l.s(6));
     draw_text(
         hdc,
         l.bg_hex,
@@ -1348,7 +1476,14 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
 
     // 3. ASCII Character Set
     draw_card_title(hdc, st, l.cards[2], "ASCII Character Set");
-    draw_row_label(hdc, st, l.s(28), l.ramp_seg.top, l.s(26), "Ramp Type");
+    draw_row_label(
+        hdc,
+        st,
+        l.s(28),
+        l.ramp_seg.top,
+        l.ramp_seg.bottom - l.ramp_seg.top,
+        "Ramp Type",
+    );
     let preset = if st.custom_mode_pinned {
         RampPreset::Custom
     } else {
@@ -1368,7 +1503,15 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         ramp_idx,
         HitTarget::RampPreset,
     );
-    draw_row_label(hdc, st, l.s(28), l.s(330), l.s(24), "Character Ramp");
+    draw_focus_ring(hdc, st, HitTarget::RampPreset(0), l.ramp_seg, l.s(6));
+    draw_row_label(
+        hdc,
+        st,
+        l.s(28),
+        l.ramp_frame.top,
+        l.ramp_frame.bottom - l.ramp_frame.top,
+        "Character Ramp",
+    );
     let frame_border = if st.edit_focused {
         C_ACCENT
     } else {
@@ -1378,35 +1521,59 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
 
     // 4. Adjustments
     draw_card_title(hdc, st, l.cards[3], "Adjustments");
-    let sliders: [(&str, f32, String); 4] = [
+    let has_video = st
+        .draft
+        .media_path
+        .as_deref()
+        .is_some_and(crate::is_video_path);
+    let cell_label = if st.draft.cell_size <= 2.5 {
+        format!("{} px (fine)", st.draft.cell_size.round() as i32)
+    } else {
+        format!("{} px", st.draft.cell_size.round() as i32)
+    };
+    let sliders: [(&str, f32, String, bool, bool); 4] = [
         (
             "Cell Size",
             ((st.draft.cell_size - 2.0) / 46.0).clamp(0.0, 1.0),
-            format!("{} px", st.draft.cell_size.round() as i32),
+            cell_label,
+            false,
+            st.draft.cell_size <= 2.5,
         ),
         (
             "Brightness",
             (st.draft.brightness + 0.5).clamp(0.0, 1.0),
             format!("{:+.2}", st.draft.brightness),
+            false,
+            false,
         ),
         (
             "Contrast",
             ((st.draft.contrast - 0.2) / 2.8).clamp(0.0, 1.0),
             format!("{:.2}x", st.draft.contrast),
+            false,
+            false,
         ),
         (
             "Video FPS",
             ((st.draft.fps_cap as f32 - 5.0) / 55.0).clamp(0.0, 1.0),
-            format!("{} fps", st.draft.fps_cap),
+            if has_video {
+                format!("{} fps", st.draft.fps_cap)
+            } else {
+                format!("{} (video)", st.draft.fps_cap)
+            },
+            !has_video,
+            false,
         ),
     ];
-    for (idx, (label, t, val_text)) in sliders.iter().enumerate() {
+    for (idx, (label, t, val_text, dimmed, fine_cell)) in sliders.iter().enumerate() {
         let row_y = l.slider_rows[idx];
-        draw_slider_icon(hdc, idx, l.s(34), row_y + l.s(11), l.s(1), C_MUTED);
-        draw_row_label(hdc, st, l.s(48), row_y, l.s(22), label);
+        let lbl_col = if *dimmed { C_DIM } else { C_MUTED };
+        draw_slider_icon(hdc, idx, l.s(34), row_y + l.s(10), l.s(1), lbl_col);
+        draw_row_label_color(hdc, st, l.s(48), row_y, l.s(20), label, lbl_col);
         let tr = l.slider_tracks[idx];
         draw_round_rect(hdc, tr, l.s(4), C_TRACK, C_TRACK);
         let knob_x = tr.left + ((tr.right - tr.left) as f32 * *t).round() as i32;
+        let fill_col = if *dimmed { C_DIM } else { C_ACCENT };
         if knob_x > tr.left {
             let filled = RECT {
                 left: tr.left,
@@ -1414,9 +1581,11 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
                 right: knob_x.min(tr.right),
                 bottom: tr.bottom,
             };
-            draw_round_rect(hdc, filled, l.s(4), C_ACCENT, C_ACCENT);
+            draw_round_rect(hdc, filled, l.s(4), fill_col, fill_col);
         }
-        let active = st.hover == Some(HitTarget::Slider(idx)) || st.active_slider == Some(idx);
+        let active = st.hover == Some(HitTarget::Slider(idx))
+            || st.active_slider == Some(idx)
+            || (st.keyboard_nav && st.focused == Some(HitTarget::Slider(idx)));
         let kr = if active { l.s(6) } else { l.s(5) };
         let cy = (tr.top + tr.bottom) / 2;
         draw_circle(
@@ -1424,23 +1593,44 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
             knob_x,
             cy,
             kr,
-            if active { C_WHITE } else { C_ACCENT_LIGHT },
-            C_ACCENT,
+            if active {
+                C_WHITE
+            } else if *dimmed {
+                C_MUTED
+            } else {
+                C_ACCENT_LIGHT
+            },
+            fill_col,
         );
+        draw_focus_ring(hdc, st, HitTarget::Slider(idx), l.slider_hits[idx], l.s(5));
+        let val_col = if *dimmed {
+            C_DIM
+        } else if *fine_cell {
+            C_ACCENT_LIGHT
+        } else {
+            C_TEXT
+        };
         draw_text(
             hdc,
             l.slider_vals[idx],
             val_text,
             st.font_small,
-            C_TEXT,
+            val_col,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
 
     // 5. Display & Layout
     draw_card_title(hdc, st, l.cards[4], "Display & Layout");
-    draw_fit_icon(hdc, l.s(34), l.fit_seg.top + l.s(13), l.s(1), C_MUTED);
-    draw_row_label(hdc, st, l.s(48), l.fit_seg.top, l.s(26), "Fit Mode");
+    draw_fit_icon(hdc, l.s(34), l.fit_seg.top + l.s(12), l.s(1), C_MUTED);
+    draw_row_label(
+        hdc,
+        st,
+        l.s(48),
+        l.fit_seg.top,
+        l.fit_seg.bottom - l.fit_seg.top,
+        "Fit Mode",
+    );
     let fit_idx = match st.draft.fit_mode {
         FitMode::Cover => 0,
         FitMode::Contain => 1,
@@ -1454,9 +1644,17 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         fit_idx,
         HitTarget::FitMode,
     );
+    draw_focus_ring(hdc, st, HitTarget::FitMode(0), l.fit_seg, l.s(6));
 
-    draw_rot_icon(hdc, l.s(34), l.rot_seg.top + l.s(13), l.s(1), C_MUTED);
-    draw_row_label(hdc, st, l.s(48), l.rot_seg.top, l.s(26), "Rotation");
+    draw_rot_icon(hdc, l.s(34), l.rot_seg.top + l.s(12), l.s(1), C_MUTED);
+    draw_row_label(
+        hdc,
+        st,
+        l.s(48),
+        l.rot_seg.top,
+        l.rot_seg.bottom - l.rot_seg.top,
+        "Rotation",
+    );
     let rot_idx = match st.draft.rotation {
         Rotation::Deg0 => 0,
         Rotation::Deg90 => 1,
@@ -1471,9 +1669,24 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         rot_idx,
         HitTarget::Rotation,
     );
+    draw_focus_ring(hdc, st, HitTarget::Rotation(0), l.rot_seg, l.s(6));
 
     // 6. Preferences & Settings
     draw_card_title(hdc, st, l.cards[5], "Preferences & Settings");
+    let hint_rc = RECT {
+        left: l.cards[5].left + l.s(180),
+        top: l.cards[5].top + l.s(6),
+        right: l.cards[5].right - l.s(12),
+        bottom: l.cards[5].top + l.s(22),
+    };
+    draw_text(
+        hdc,
+        hint_rc,
+        "Enter: Apply \u{2022} Esc / X: Hide to tray",
+        st.font_small,
+        C_DIM,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
     draw_toggle_row(
         hdc,
         st,
@@ -1482,6 +1695,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         st.hover == Some(HitTarget::AutoPause),
         "Auto-pause on fullscreen app or lock",
     );
+    draw_focus_ring(hdc, st, HitTarget::AutoPause, l.toggle_hit, l.s(6));
     draw_toggle_row(
         hdc,
         st,
@@ -1490,6 +1704,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         st.hover == Some(HitTarget::StartWithWindows),
         "Start with Windows (minimized in tray)",
     );
+    draw_focus_ring(hdc, st, HitTarget::StartWithWindows, l.startup_hit, l.s(6));
 
     // Bottom Action Bar
     let apply_bg = if st.pressed == Some(HitTarget::Apply) {
@@ -1500,6 +1715,7 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_APPLY
     };
     draw_round_rect(hdc, l.apply_btn, l.s(8), apply_bg, apply_bg);
+    draw_focus_ring(hdc, st, HitTarget::Apply, l.apply_btn, l.s(8));
     let apply_cx = (l.apply_btn.left + l.apply_btn.right) / 2;
     let apply_cy = (l.apply_btn.top + l.apply_btn.bottom) / 2;
     draw_checkmark(hdc, apply_cx - l.s(54), apply_cy, l.s(1).max(2), C_APPLY_TEXT);
@@ -1520,10 +1736,11 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_BTN
     };
     draw_round_rect(hdc, l.reset_btn, l.s(8), reset_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::Reset, l.reset_btn, l.s(8));
     draw_text(
         hdc,
         l.reset_btn,
-        "Reset Defaults",
+        "Reset Style",
         st.font_normal,
         C_TEXT,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1535,10 +1752,11 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_BTN
     };
     draw_round_rect(hdc, l.quit_btn, l.s(8), quit_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::Quit, l.quit_btn, l.s(8));
     draw_text(
         hdc,
         l.quit_btn,
-        "Quit",
+        "Quit Engine",
         st.font_normal,
         C_TEXT,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1573,6 +1791,7 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         C_BTN
     };
     draw_round_rect(hdc, l.hist_select_all, l.s(6), sel_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::HistorySelectAll, l.hist_select_all, l.s(6));
     draw_text(
         hdc,
         l.hist_select_all,
@@ -1591,6 +1810,13 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
     };
     let del_border = if sel_count == 0 { C_RECESSED_BORDER } else { del_bg };
     draw_round_rect(hdc, l.hist_delete_sel, l.s(6), del_bg, del_border);
+    draw_focus_ring(
+        hdc,
+        st,
+        HitTarget::HistoryDeleteSelected,
+        l.hist_delete_sel,
+        l.s(6),
+    );
     let del_lbl = if sel_count > 0 {
         format!("Delete ({sel_count})")
     } else {
@@ -1605,18 +1831,36 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    let clr_bg = if st.hover == Some(HitTarget::HistoryClearAll) && total > 0 {
+    let confirm_clear = total > 0
+        && st
+            .confirm_clear_until
+            .is_some_and(|deadline| Instant::now() < deadline);
+    let clr_bg = if confirm_clear {
+        if st.hover == Some(HitTarget::HistoryClearAll) {
+            C_DANGER_HOVER
+        } else {
+            C_DANGER
+        }
+    } else if st.hover == Some(HitTarget::HistoryClearAll) && total > 0 {
         C_BTN_HOVER
     } else {
         C_BTN
     };
-    draw_round_rect(hdc, l.hist_clear_all, l.s(6), clr_bg, C_BTN_BORDER);
+    let clr_border = if confirm_clear { clr_bg } else { C_BTN_BORDER };
+    draw_round_rect(hdc, l.hist_clear_all, l.s(6), clr_bg, clr_border);
+    draw_focus_ring(hdc, st, HitTarget::HistoryClearAll, l.hist_clear_all, l.s(6));
     draw_text(
         hdc,
         l.hist_clear_all,
-        "Clear",
+        if confirm_clear { "Confirm?" } else { "Clear" },
         st.font_small,
-        if total > 0 { C_TEXT } else { C_DIM },
+        if confirm_clear {
+            C_WHITE
+        } else if total > 0 {
+            C_TEXT
+        } else {
+            C_DIM
+        },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
@@ -1624,9 +1868,9 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
     if total == 0 {
         let empty_rc = RECT {
             left: l.hist_list_card.left + l.s(20),
-            top: l.hist_list_card.top + l.s(180),
+            top: l.hist_list_card.top + l.s(150),
             right: l.hist_list_card.right - l.s(20),
-            bottom: l.hist_list_card.top + l.s(210),
+            bottom: l.hist_list_card.top + l.s(180),
         };
         draw_text(
             hdc,
@@ -1660,9 +1904,15 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                 st.hover,
                 Some(HitTarget::HistoryLoad(i) | HitTarget::HistoryCheck(i) | HitTarget::HistoryDeleteOne(i)) if i == idx
             );
-            let row_bg = if hovered_row { C_BTN } else { C_RECESSED };
+            let missing = !entry.path.is_file();
+            let row_bg = if hovered_row && !missing {
+                C_BTN
+            } else {
+                C_RECESSED
+            };
             let row_border = if is_active { C_ACCENT } else { C_RECESSED_BORDER };
             draw_round_rect(hdc, row, l.s(8), row_bg, row_border);
+            draw_focus_ring(hdc, st, HitTarget::HistoryLoad(idx), row, l.s(8));
 
             let checked = st.selected_history.get(idx).copied().unwrap_or(false);
             let chk_bg = if checked { C_ACCENT } else { C_CARD };
@@ -1678,7 +1928,7 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                     (chk.left + chk.right) / 2,
                     (chk.top + chk.bottom) / 2,
                     l.s(1),
-                    C_WHITE,
+                    C_ACCENT_TEXT,
                 );
             }
 
@@ -1704,7 +1954,6 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Unknown");
-            let missing = !entry.path.is_file();
             let title_text = if missing {
                 format!("{fname}  (missing)")
             } else {
@@ -1736,11 +1985,15 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                 Rotation::Deg180 => "180\u{00B0}",
                 Rotation::Deg270 => "270\u{00B0}",
             };
-            let meta_line = format!(
-                "{mode_s} \u{2022} {}px \u{2022} {rot_s} \u{2022} {}",
-                entry.config.cell_size.round() as i32,
-                format_bytes(entry.file_size)
-            );
+            let meta_line = if missing {
+                "File missing on disk \u{2014} click \u{00D7} to remove".to_string()
+            } else {
+                format!(
+                    "{mode_s} \u{2022} {}px \u{2022} {rot_s} \u{2022} {}",
+                    entry.config.cell_size.round() as i32,
+                    format_bytes(entry.file_size)
+                )
+            };
             let meta_rc = RECT {
                 left: badge.left,
                 top: row.top + l.s(29),
@@ -1752,7 +2005,7 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                 meta_rc,
                 &meta_line,
                 st.font_small,
-                C_MUTED,
+                if missing { C_AMBER } else { C_MUTED },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
 
@@ -1775,6 +2028,15 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         }
 
         if total > HIST_PAGE_ROWS {
+            let thumb = scrollbar_thumb_rect(l.hist_scroll_track, st.history_scroll, total);
+            draw_round_rect(hdc, l.hist_scroll_track, l.s(4), C_RECESSED, C_RECESSED);
+            let thumb_col = if st.scrolling_history || st.hover == Some(HitTarget::HistoryScroll) {
+                C_ACCENT_LIGHT
+            } else {
+                C_DIM
+            };
+            draw_round_rect(hdc, thumb, l.s(4), thumb_col, thumb_col);
+
             let foot_rc = RECT {
                 left: l.hist_list_card.left + l.s(12),
                 top: l.hist_list_card.bottom - l.s(24),
@@ -1785,7 +2047,7 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
                 hdc,
                 foot_rc,
                 &format!(
-                    "Showing {}-{} of {total} (scroll wheel for more)",
+                    "Showing {}-{} of {total} \u{2022} drag bar or scroll wheel",
                     st.history_scroll + 1,
                     end
                 ),
@@ -1796,12 +2058,13 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         }
     }
 
-    let back_bg = if st.hover == Some(HitTarget::Tab(0)) {
+    let back_bg = if st.hover == Some(HitTarget::HistoryBack) {
         C_BTN_HOVER
     } else {
         C_BTN
     };
     draw_round_rect(hdc, l.hist_back_btn, l.s(8), back_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::HistoryBack, l.hist_back_btn, l.s(8));
     draw_text(
         hdc,
         l.hist_back_btn,
@@ -1817,10 +2080,11 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         C_BTN
     };
     draw_round_rect(hdc, l.quit_btn, l.s(8), quit_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::Quit, l.quit_btn, l.s(8));
     draw_text(
         hdc,
         l.quit_btn,
-        "Quit",
+        "Quit Engine",
         st.font_normal,
         C_TEXT,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1899,9 +2163,9 @@ unsafe fn draw_header_status(hdc: HDC, st: &WindowState) {
 unsafe fn draw_card_title(hdc: HDC, st: &WindowState, card: RECT, title: &str) {
     let rc = RECT {
         left: card.left + st.layout.s(12),
-        top: card.top + st.layout.s(8),
+        top: card.top + st.layout.s(6),
         right: card.right - st.layout.s(12),
-        bottom: card.top + st.layout.s(26),
+        bottom: card.top + st.layout.s(22),
     };
     draw_text(
         hdc,
@@ -2005,7 +2269,7 @@ unsafe fn draw_segmented<F: Fn(usize) -> HitTarget>(
             seg,
             label,
             if i == selected { st.font_bold } else { st.font_small },
-            if i == selected { C_WHITE } else { C_MUTED },
+            if i == selected { C_ACCENT_TEXT } else { C_MUTED },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     }
@@ -2391,6 +2655,318 @@ fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
+unsafe fn draw_focus_ring(
+    hdc: HDC,
+    st: &WindowState,
+    target: HitTarget,
+    rc: RECT,
+    radius: i32,
+) {
+    if !st.keyboard_nav || st.focused != Some(target) {
+        return;
+    }
+    let pen = CreatePen(PS_SOLID, 1, C_ACCENT_LIGHT);
+    let old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_br);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_brand_badge(hdc: HDC, badge: RECT, unit: i32) {
+    let u = unit.max(1);
+    draw_round_rect(hdc, badge, 8 * u, cr(14, 18, 25), C_BTN_BORDER);
+    let frame = RECT {
+        left: badge.left + 4 * u,
+        top: badge.top + 5 * u,
+        right: badge.right - 4 * u,
+        bottom: badge.bottom - 5 * u,
+    };
+    draw_round_rect(hdc, frame, 5 * u, cr(14, 18, 25), C_ACCENT);
+    draw_circle(
+        hdc,
+        frame.right - 7 * u,
+        frame.top + 6 * u,
+        2 * u,
+        C_ACCENT_LIGHT,
+        C_ACCENT_LIGHT,
+    );
+    draw_stroke(
+        hdc,
+        &[
+            (frame.left + 2 * u, frame.bottom - 3 * u),
+            (frame.left + 8 * u, frame.top + 7 * u),
+            (frame.left + 13 * u, frame.bottom - 4 * u),
+        ],
+        (2 * u).min(2),
+        C_APPLY,
+    );
+    draw_stroke(
+        hdc,
+        &[
+            (frame.left + 11 * u, frame.bottom - 5 * u),
+            (frame.left + 16 * u, frame.top + 9 * u),
+            (frame.right - 2 * u, frame.bottom - 3 * u),
+        ],
+        (2 * u).min(2),
+        C_ACCENT,
+    );
+}
+
+fn scroll_from_y(track: RECT, y: i32, total: usize) -> usize {
+    let max_scroll = total.saturating_sub(HIST_PAGE_ROWS);
+    if max_scroll == 0 {
+        return 0;
+    }
+    let h = (track.bottom - track.top).max(1);
+    let t = ((y - track.top) as f32 / h as f32).clamp(0.0, 1.0);
+    (t * max_scroll as f32).round() as usize
+}
+
+fn scrollbar_thumb_rect(track: RECT, scroll: usize, total: usize) -> RECT {
+    let track_h = (track.bottom - track.top).max(1);
+    let max_scroll = total.saturating_sub(HIST_PAGE_ROWS);
+    if max_scroll == 0 {
+        return track;
+    }
+    let thumb_h = ((track_h as f32 * HIST_PAGE_ROWS as f32 / total as f32).round() as i32)
+        .clamp(24, track_h);
+    let travel = (track_h - thumb_h).max(0);
+    let top = track.top + ((travel as f32 * scroll as f32 / max_scroll as f32).round() as i32);
+    RECT {
+        left: track.left,
+        top,
+        right: track.right,
+        bottom: (top + thumb_h).min(track.bottom),
+    }
+}
+
+fn build_focus_ring(st: &WindowState) -> Vec<HitTarget> {
+    if st.tab == UiTab::History {
+        let mut ring = vec![HitTarget::Tab(0), HitTarget::HistorySelectAll];
+        if st.selected_history.iter().any(|&b| b) {
+            ring.push(HitTarget::HistoryDeleteSelected);
+        }
+        if !st.history.entries.is_empty() {
+            ring.push(HitTarget::HistoryClearAll);
+            let idx = match st.focused {
+                Some(HitTarget::HistoryLoad(i)) if i < st.history.entries.len() => i,
+                _ => st.history_scroll.min(st.history.entries.len().saturating_sub(1)),
+            };
+            ring.push(HitTarget::HistoryLoad(idx));
+        }
+        ring.push(HitTarget::HistoryBack);
+        ring.push(HitTarget::Quit);
+        return ring;
+    }
+
+    vec![
+        HitTarget::Tab(0),
+        HitTarget::ChooseMedia,
+        HitTarget::ClearMedia,
+        HitTarget::ColorMode(0),
+        HitTarget::FgColor,
+        HitTarget::BgColor,
+        HitTarget::RampPreset(0),
+        HitTarget::RampEdit,
+        HitTarget::Slider(0),
+        HitTarget::Slider(1),
+        HitTarget::Slider(2),
+        HitTarget::Slider(3),
+        HitTarget::FitMode(0),
+        HitTarget::Rotation(0),
+        HitTarget::AutoPause,
+        HitTarget::StartWithWindows,
+        HitTarget::Apply,
+        HitTarget::Reset,
+        HitTarget::Quit,
+    ]
+}
+
+unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
+    if vk == VK_ESCAPE.0 {
+        UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::CloseWindow));
+        return true;
+    }
+    if vk == VK_TAB.0 {
+        st.keyboard_nav = true;
+        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let ring = build_focus_ring(st);
+        if ring.is_empty() {
+            return true;
+        }
+        let next = match st.focused.and_then(|f| ring.iter().position(|&r| r == f)) {
+            Some(pos) if shift => ring[(pos + ring.len() - 1) % ring.len()],
+            Some(pos) => ring[(pos + 1) % ring.len()],
+            None if shift => *ring.last().unwrap(),
+            None => ring[0],
+        };
+        st.focused = Some(next);
+        if next == HitTarget::RampEdit && !st.ramp_edit.0.is_null() {
+            let _ = SetFocus(Some(st.ramp_edit));
+        } else {
+            let _ = SetFocus(Some(hwnd));
+        }
+        return true;
+    }
+
+    if vk == VK_RETURN.0 {
+        let activate = match st.focused {
+            Some(
+                t @ (HitTarget::ChooseMedia
+                | HitTarget::ClearMedia
+                | HitTarget::FgColor
+                | HitTarget::BgColor
+                | HitTarget::Reset
+                | HitTarget::Quit
+                | HitTarget::HistorySelectAll
+                | HitTarget::HistoryDeleteSelected
+                | HitTarget::HistoryClearAll
+                | HitTarget::HistoryLoad(_)
+                | HitTarget::HistoryBack),
+            ) => t,
+            _ => HitTarget::Apply,
+        };
+        handle_click(hwnd, st, activate);
+        return true;
+    }
+
+    if st.focused == Some(HitTarget::RampEdit) {
+        return false;
+    }
+
+    if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+        let step: i32 = if vk == VK_RIGHT.0 { 1 } else { -1 };
+        st.keyboard_nav = true;
+        match st.focused {
+            Some(HitTarget::Tab(_)) => {
+                let next_tab = if st.tab == UiTab::Settings {
+                    UiTab::History
+                } else {
+                    UiTab::Settings
+                };
+                switch_tab(st, next_tab);
+                st.focused = Some(HitTarget::Tab(0));
+                return true;
+            }
+            Some(HitTarget::ColorMode(_)) => {
+                let cur = i32::from(st.draft.color_mode == ColorMode::Monochrome);
+                let next = (cur + step).rem_euclid(2) as usize;
+                handle_click(hwnd, st, HitTarget::ColorMode(next));
+                return true;
+            }
+            Some(HitTarget::RampPreset(_)) => {
+                let cur = match classify_ramp(&st.draft.char_ramp) {
+                    RampPreset::Standard => 0,
+                    RampPreset::Dense => 1,
+                    RampPreset::Blocks => 2,
+                    RampPreset::Custom => 3,
+                };
+                let next = (cur + step).rem_euclid(4) as usize;
+                handle_click(hwnd, st, HitTarget::RampPreset(next));
+                return true;
+            }
+            Some(HitTarget::FitMode(_)) => {
+                let cur = match st.draft.fit_mode {
+                    FitMode::Cover => 0,
+                    FitMode::Contain => 1,
+                    FitMode::Stretch => 2,
+                };
+                let next = (cur + step).rem_euclid(3) as usize;
+                handle_click(hwnd, st, HitTarget::FitMode(next));
+                return true;
+            }
+            Some(HitTarget::Rotation(_)) => {
+                let cur = match st.draft.rotation {
+                    Rotation::Deg0 => 0,
+                    Rotation::Deg90 => 1,
+                    Rotation::Deg180 => 2,
+                    Rotation::Deg270 => 3,
+                };
+                let next = (cur + step).rem_euclid(4) as usize;
+                handle_click(hwnd, st, HitTarget::Rotation(next));
+                return true;
+            }
+            Some(HitTarget::Slider(idx)) => {
+                match idx {
+                    0 => st.draft.cell_size = (st.draft.cell_size + step as f32).clamp(2.0, 48.0),
+                    1 => {
+                        st.draft.brightness =
+                            ((st.draft.brightness + step as f32 * 0.05) * 100.0).round() / 100.0;
+                        st.draft.brightness = st.draft.brightness.clamp(-0.5, 0.5);
+                    }
+                    2 => {
+                        st.draft.contrast =
+                            ((st.draft.contrast + step as f32 * 0.1) * 100.0).round() / 100.0;
+                        st.draft.contrast = st.draft.contrast.clamp(0.2, 3.0);
+                    }
+                    _ => {
+                        let next_fps = st.draft.fps_cap as i32 + step * 5;
+                        st.draft.fps_cap = next_fps.clamp(5, 60) as u32;
+                    }
+                }
+                emit_preview(st);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    if st.tab == UiTab::History && !st.history.entries.is_empty() && (vk == VK_UP.0 || vk == VK_DOWN.0) {
+        st.keyboard_nav = true;
+        let len = st.history.entries.len();
+        let next_idx = match st.focused {
+            Some(HitTarget::HistoryLoad(i)) => {
+                if vk == VK_DOWN.0 {
+                    (i + 1).min(len - 1)
+                } else {
+                    i.saturating_sub(1)
+                }
+            }
+            _ => st.history_scroll.min(len - 1),
+        };
+        st.focused = Some(HitTarget::HistoryLoad(next_idx));
+        if next_idx < st.history_scroll {
+            st.history_scroll = next_idx;
+        } else if next_idx >= st.history_scroll + HIST_PAGE_ROWS {
+            st.history_scroll = next_idx + 1 - HIST_PAGE_ROWS;
+        }
+        return true;
+    }
+
+    if vk == VK_SPACE.0 {
+        st.keyboard_nav = true;
+        if let Some(target) = st.focused {
+            match target {
+                HitTarget::Tab(_) => {
+                    let next = usize::from(st.tab == UiTab::Settings);
+                    handle_click(hwnd, st, HitTarget::Tab(next));
+                }
+                HitTarget::ColorMode(_) => {
+                    let next = usize::from(st.draft.color_mode == ColorMode::TrueColor);
+                    handle_click(hwnd, st, HitTarget::ColorMode(next));
+                }
+                HitTarget::HistoryLoad(idx) => {
+                    handle_click(hwnd, st, HitTarget::HistoryCheck(idx));
+                }
+                other => handle_click(hwnd, st, other),
+            }
+            return true;
+        }
+    }
+
+    if vk == VK_DELETE.0 && st.tab == UiTab::History {
+        if let Some(HitTarget::HistoryLoad(idx)) = st.focused {
+            st.keyboard_nav = true;
+            handle_click(hwnd, st, HitTarget::HistoryDeleteOne(idx));
+            return true;
+        }
+    }
+
+    false
+}
+
 unsafe fn set_hwnd_text(hwnd: HWND, text: &str) {
     let _ = SetWindowTextW(hwnd, PCWSTR(to_wide(text).as_ptr()));
 }
@@ -2414,19 +2990,27 @@ unsafe extern "system" fn ramp_edit_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let vk = wparam.0 as u16;
-    if msg == WM_KEYDOWN && (vk == VK_RETURN.0 || vk == VK_ESCAPE.0) {
+    if msg == WM_KEYDOWN && (vk == VK_RETURN.0 || vk == VK_ESCAPE.0 || vk == VK_TAB.0) {
         let parent = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _);
         if !parent.0.is_null() {
             let _ = PostMessageW(Some(parent), WM_KEYDOWN, wparam, lparam);
         }
         return LRESULT(0);
     }
-    if msg == WM_CHAR && (wparam.0 == 13 || wparam.0 == 27) {
+    if msg == WM_CHAR && (wparam.0 == 9 || wparam.0 == 13 || wparam.0 == 27) {
         return LRESULT(0);
     }
     let orig = EDIT_ORIG_PROC.load(Ordering::Relaxed);
     let proc: WNDPROC = std::mem::transmute(orig);
     CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+}
+
+fn center_in_work_area(work: RECT, win_w: i32, win_h: i32) -> (i32, i32) {
+    let x = (work.left + (work.right - work.left - win_w) / 2)
+        .clamp(work.left, (work.right - win_w).max(work.left));
+    let y = (work.top + (work.bottom - work.top - win_h) / 2)
+        .clamp(work.top, (work.bottom - win_h).max(work.top));
+    (x, y)
 }
 
 fn build_tray_icon() -> Result<Icon, String> {
@@ -2495,5 +3079,51 @@ mod tests {
             l.hit_test((row.left + row.right) / 2, (row.top + row.bottom) / 2, UiTab::History, 3, 0),
             Some(HitTarget::HistoryLoad(0))
         );
+    }
+
+    #[test]
+    fn compact_layout_fits_within_client_bounds_and_clamps_to_work_area() {
+        let l = UiLayout::new(96);
+        assert!(l.cards[5].bottom < l.apply_btn.top);
+        assert!(l.apply_btn.bottom < CLIENT_H);
+
+        let (_, last_chk, last_del) = l.hist_row_rects(HIST_PAGE_ROWS - 1);
+        assert!(last_chk.bottom < l.hist_list_card.bottom - 24);
+        assert!(last_del.bottom < l.hist_list_card.bottom - 24);
+
+        // Centered inside a normal 1920x1080@150% work area (1280x672 DIP).
+        let (x, y) = center_in_work_area(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 672,
+            },
+            496,
+            671,
+        );
+        assert_eq!(x, 392);
+        assert_eq!(y, 0);
+
+        // If work area is shorter than the window, clamp to top instead of going off-screen.
+        let (_, clipped_y) = center_in_work_area(
+            RECT {
+                left: 0,
+                top: 40,
+                right: 1024,
+                bottom: 600,
+            },
+            496,
+            671,
+        );
+        assert_eq!(clipped_y, 40);
+
+        let track = l.hist_scroll_track;
+        assert_eq!(scroll_from_y(track, track.top, 20), 0);
+        assert_eq!(scroll_from_y(track, track.bottom, 20), 20 - HIST_PAGE_ROWS);
+        let top_thumb = scrollbar_thumb_rect(track, 0, 20);
+        let bot_thumb = scrollbar_thumb_rect(track, 20 - HIST_PAGE_ROWS, 20);
+        assert_eq!(top_thumb.top, track.top);
+        assert_eq!(bot_thumb.bottom, track.bottom);
     }
 }

@@ -12,18 +12,18 @@ A **lightweight native Rust Windows desktop live wallpaper engine (`Chiselith`)*
 | **Video Decoding** | `ffmpeg.exe` subprocess streaming raw frames (capped at 640px width for minimal RAM & pipe overhead) |
 | **Rendering Pipeline** | CPU ASCII rasterizer (`fontdue` glyph cache) + native D3D11/DirectComposition (`IDCompositionDevice` + `CreateSwapChainForComposition`) — zero shader compiler (`igc64`/`d3dcompiler`) or `wgpu` overhead |
 | **Visual Modes** | True-color RGB + Monochrome / custom two-tone tint modes; core controls: char ramp, cell size (density), brightness/contrast, FPS cap, aspect fit (`Cover` / `Contain` / `Stretch`), rotation (`0°`/`90°`/`180°`/`270°`) |
-| **UI & Control Surface** | System tray icon (`tray-icon`) + native Win32 Settings window (`ChooseColorW`, trackbars, **Apply**, **Quit**) + isolated `--pick-file` subprocess (`GetOpenFileNameW`) |
+| **UI & Control Surface** | System tray icon (`tray-icon`) + custom-painted dark Win32 Settings/History UI (`Settings \| History` tabs, `ChooseColorW`, custom sliders, `Enter`/`Esc`, **Apply Settings**, **Quit**) + isolated `--pick-file` subprocess (`GetOpenFileNameW`) |
 | **Multi-Monitor** | Auto-cover all connected monitors; same active media & ASCII settings rendered cleanly on each monitor (adapted to each monitor's resolution/aspect ratio) |
 | **Audio** | Silent only in v1 (no audio playback/sync) |
 | **Interactivity** | Passive background behind desktop icons (no mouse-reactive effects; clicks pass through normally) |
 | **Power / Idle** | Auto-pause rendering when a fullscreen app/game is focused or workstation is locked |
 
 ## 3. Implemented Architecture
-- **Win32 Desktop Layer** ([`src/win32.rs`](../src/win32.rs)): Discovers `WorkerW` / `Progman` behind `SHELLDLL_DefView` (Win10 sibling `WorkerW` + Win11 `24H2`/`26H2` `Progman` behind `DefView`), attaches a native D3D11 + DirectComposition (`IDCompositionTarget` + `CreateSwapChainForComposition`) visual per monitor, trims idle pages with `EmptyWorkingSet`, and detects fullscreen/lock via `SHQueryUserNotificationState` + monitor rect checks.
-- **CPU + DirectComposition ASCII Renderer** ([`src/render.rs`](../src/render.rs)): Builds a compact `fontdue` Consolas glyph-coverage cache (`GlyphCache`) and uploads BGRA ASCII frames directly via `UpdateSubresource` + `Present(0, 0)` (reusing/dropping the CPU scratch buffer for static images).
-- **Media Pipeline** ([`src/media.rs`](../src/media.rs)): Pure-Rust `image` crate decoding for `JPG`/`PNG` (dropped immediately after rendering static images); `ffprobe.exe` + `ffmpeg.exe` (`CREATE_NO_WINDOW`, `-stream_loop -1`, max width 640px) streaming raw RGBA frames on a background thread.
-- **UI & Tray** ([`src/ui.rs`](../src/ui.rs)): `tray-icon` menu (`Open Settings`, `Quit`) + native Win32 Settings window (`Segoe UI`, trackbars, `ChooseColorW`, **Apply**, **Reset Defaults**, **Quit**) + isolated `--pick-file` subprocess so shell/OneDrive file-dialog DLLs never remain in the background process.
-- **Persistence & Loop** ([`src/config.rs`](../src/config.rs), [`src/main.rs`](../src/main.rs)): Persists `AppConfig` to `%APPDATA%\chiselith\config.json`; uses a pure Win32 `WaitMessage` + adaptive `SetTimer` loop (`200ms` idle / `fps_cap` video).
+- **Win32 Desktop Layer** ([`src/win32.rs`](../src/win32.rs)): Discovers `WorkerW` / `Progman` behind `SHELLDLL_DefView` (Win10 sibling `WorkerW` + Win11 `24H2`/`26H2` `Progman` behind `DefView`), attaches a native D3D11 + DirectComposition (`IDCompositionTarget` + `CreateSwapChainForComposition`) visual per monitor, runs `ResilienceWatcher` (`WM_DISPLAYCHANGE` + `TaskbarCreated` recovery), manages `HKCU\...\Run\Chiselith`, trims idle pages with `EmptyWorkingSet`, and detects fullscreen/lock via `SHQueryUserNotificationState` + monitor rect checks.
+- **CPU + DirectComposition ASCII Renderer** ([`src/render.rs`](../src/render.rs)): Builds a compact `fontdue` Consolas glyph-coverage cache (`GlyphCache`, `2–48px` cells) and uploads BGRA ASCII frames directly via `UpdateSubresource` + `Present(0, 0)` (reusing/dropping the CPU scratch buffer for static images).
+- **Media Pipeline** ([`src/media.rs`](../src/media.rs)): Pure-Rust `image` crate decoding for `JPG`/`PNG` (dropped immediately after rendering static images); exe-adjacent/`PATH` `ffprobe.exe` (resolution + duration) & `ffmpeg.exe` (`CREATE_NO_WINDOW`, `-ss` resume seek + `-stream_loop -1`, max width 640px) streaming raw RGBA frames on a background thread.
+- **UI & Tray** ([`src/ui.rs`](../src/ui.rs)): `tray-icon` menu (`Open Settings`, `Quit`) + custom-painted dark Win32 `Settings | History` UI (`DwmSetWindowAttribute` dark chrome, embedded `.ico`, instant preview on release/controls, selective/bulk History delete, `Enter`/`Esc`) + isolated `--pick-file` subprocess so shell/OneDrive file-dialog DLLs never remain in the background process.
+- **Persistence & Loop** ([`src/config.rs`](../src/config.rs), [`src/main.rs`](../src/main.rs)): Persists `AppConfig` (`%APPDATA%\chiselith\config.json`) & `WallpaperHistory` (`history.json`); uses a pure Win32 `WaitMessage` + adaptive `SetTimer` loop (`200ms` idle / `fps_cap` video) with preview cache & auto-pause resume tracking.
 
 ## 4. Environment Status (Verified on Host)
 - **Ready**:
@@ -37,17 +37,13 @@ A **lightweight native Rust Windows desktop live wallpaper engine (`Chiselith`)*
 - **Active Skill Registry**: See [`docs/SKILLS.md`](SKILLS.md) for the maintained list of workspace (`.agents/skills/`) and global (`~/.gemini/config/skills/`) skills and when each should be used.
 
 ## 6. Current Project Status
-- **Stage**: v1 Ultra-Low-RAM D3D11+DirectComposition Engine Verified Live (`6.16 MB` Working Set / `76.23 MB` Private RAM; wallpaper confirmed applying on Win11 `26H2` desktop).
+- **Stage**: `v0.2.1` Tagged & Released (`Chiselith-Setup-v0.2.1.exe` via GitHub Releases; compact keyboard-accessible UI + `2.76 MB` Private Working Set / `8.92 MB` Working Set measured on `v0.2.0`).
 - **Verified Checks**:
   - `cargo clippy --all-targets -- -D warnings` — 0 warnings.
-  - `cargo test` — 5/5 unit tests passing (`config`, `media`, `render`).
-  - `cargo build --release` — `target\release\chiselith.exe` (`1.27 MB`) built cleanly.
-  - Live desktop run (`PID 18444`, Win11 `26H2` `26300`): `DirectComposition D3D11 Present succeeded`; `6.16 MB` Working Set / `76.23 MB` Private Memory (down from `378.66 MB` / `322.81 MB` with `wgpu` DX12).
+  - `cargo test` — **17 passed, 0 failed** (+ 1 ignored live-FFmpeg `.mp4` + resume-seek test).
+  - `cargo build --release` — `target\release\chiselith.exe` + GitHub Actions `Release` `v0.2.1` (`Chiselith-Setup-v0.2.1.exe`).
 - **Next Steps**:
-  1. Visually verify live `.mp4` wallpaper playback, FPS cap, and fullscreen/lock auto-pause directly on your interactive Windows desktop (sandboxed `run_command` desktop `exebox-*` isolates `Progman`, while `ffprobe`/`ffmpeg` `.mp4` streaming + clean stop verified via `--ignored` test).
-  2. **Release & Distribution Pipeline (`installer.iss`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
-     - Builds a single per-user Inno Setup `Chiselith-Setup-v<version>.exe` (`PrivilegesRequired=lowest` to `{localappdata}\Programs\Chiselith\`) bundling `chiselith.exe`, private `ffmpeg.exe` + `ffprobe.exe`, and `FFMPEG-LICENSE.txt` without touching system `PATH`.
-     - `src/media.rs` (`resolve_tool_with_dir`) checks exe-adjacent `ffmpeg.exe`/`ffprobe.exe` first before falling back to `PATH` and surfaces a clear missing-FFmpeg error message; uninstalling removes program files, Start Menu shortcut, `HKCU\...\Run\Chiselith`, and `%APPDATA%\chiselith\`.
+  1. Address remaining `/impeccable critique` (`32/40`) polish items (`F1`–`F7`: swatch dim overlay, `"dark -> bright"` ramp hint, missing-row cursor, `Confirm?` timer expiry, `Ctrl+A` in `ramp_edit`, `<671 DIP` vertical scroll fallback) when ready.
 
 ## 7. Modification Log
 - **2026-12-10**: Installed `grill-me` and `grilling` skills in `.agents/skills/`; completed `/grill-me` design interview; created `AGENTS.md`, `docs/PROJECT_CONTEXT.md`, and `docs/KNOWLEDGE_GRAPH.md`.
@@ -86,3 +82,7 @@ A **lightweight native Rust Windows desktop live wallpaper engine (`Chiselith`)*
 - **2026-12-11**: Implemented v0.2 features: lowered min `cell_size` from `4px` to `2px` (`config.rs`, `render.rs`, `ui.rs` with `3.5px` font floor), instant live desktop preview (on slider release + immediate control clicks, reverting on unapplied close while dropping cached preview buffer on close), video auto-pause resume timestamp (`probe_video_info` duration + `-ss` single-pass resume in `media.rs` & `main.rs`), and persistent `WallpaperHistory` (`%APPDATA%\chiselith\history.json`) with tabbed `Settings | History` UI featuring 1-click load and selective/bulk deletion.
 - **2026-12-11**: Fixed header status dot/text overlap (`draw_header_status` in `src/ui.rs` now uses `DT_CALCRECT` exact GDI width measurement + `DT_END_ELLIPSIS`).
 - **2026-12-11**: Bumped package version to `0.2.0` in `Cargo.toml` / `Cargo.lock` for GitHub release `v0.2.0`.
+- **2026-12-12**: Installed `pbakaus/impeccable` (`v4.13.8`) globally in `~/.gemini/config/skills/impeccable` and listed it in `docs/SKILLS.md`.
+- **2026-12-12**: Completed Phase 1 local UI fixes from `/impeccable critique`: compacted Settings/History window to `480x632` DIP (`HIST_PAGE_ROWS = 8`) clamped inside `SPI_GETWORKAREA` via `center_in_work_area` (`F4`), fixed active pill & checked-box text contrast (`C_ACCENT_TEXT = #06131D`) and raised `C_DIM` (`#8894A5`) (`F3`), and surfaced live preview & apply media errors inline inside `media_pill` via `SettingsWindow::set_media_error` without overwriting `Unsaved` dirty state (`F1`).
+- **2026-12-12**: Completed Phase 2 local UI fixes (`F2`, `F5`–`F10`): added full `Tab`/`Shift+Tab`/Arrow/`Space`/`Delete` keyboard navigation with `:focus-visible`-style GDI focus rings (`F2`), auto-switched `ColorMode::Monochrome` when picking `Glyph Color` (`F5`), added 4s two-click `"Confirm?"` safety on History `Clear` plus guarded `(missing)` rows from breaking active wallpapers (`F6`), dimmed `Video FPS` on static images & highlighted `2 px (fine)` cells (`F7`), added draggable History scrollbar (`F8`), replaced text badge with GDI Chiselith mountain-sun mark (`F9`), and updated copy (`Reset Style`, `Quit Engine`, `"Enter: Apply • Esc / X: Hide to tray"`) (`F10`).
+- **2026-12-12**: Bumped package version to `0.2.1` in `Cargo.toml` / `Cargo.lock` and tagged `v0.2.1` on `main` for GitHub Release automation.

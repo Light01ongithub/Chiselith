@@ -1,5 +1,6 @@
 /target/
 /dist/
+/.impeccable/
 *.log
 .DS_Store
 Thumbs.db

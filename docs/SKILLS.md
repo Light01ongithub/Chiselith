@@ -22,3 +22,4 @@
 | `ponytail-debt` | `~/.gemini/config/skills/ponytail-debt/SKILL.md` | `DietrichGebert/ponytail` | List all `shortcut:` debt comments (`/ponytail-debt`). |
 | `ponytail-gain` | `~/.gemini/config/skills/ponytail-gain/SKILL.md` | `DietrichGebert/ponytail` | Display Ponytail benchmark savings (`/ponytail-gain`). |
 | `ponytail-help` | `~/.gemini/config/skills/ponytail-help/SKILL.md` | `DietrichGebert/ponytail` | Quick reference for Ponytail levels and commands (`/ponytail-help`). |
+| `impeccable` | `~/.gemini/config/skills/impeccable/SKILL.md` | `pbakaus/impeccable` | Frontend/UI design, critique, audit, polish, layout, typography, color, and motion (`v4.13.8`). |
