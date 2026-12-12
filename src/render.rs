@@ -9,21 +9,14 @@ const MAX_GLYPHS: usize = 128;
 pub struct GlyphCache {
     cell_w: u32,
     cell_h: u32,
-    ramp: String,
     glyphs: Vec<Vec<u8>>,
 }
 
-pub struct AsciiRenderer {
-    cache: GlyphCache,
-    scratch: Vec<u32>,
-}
+pub struct AsciiRenderer;
 
 impl AsciiRenderer {
-    pub fn new(cfg: &AppConfig) -> Self {
-        Self {
-            cache: build_glyph_cache(&cfg.char_ramp, cfg.cell_size),
-            scratch: Vec::new(),
-        }
+    pub fn new(_cfg: &AppConfig) -> Self {
+        Self
     }
 
     pub fn render_to_hosts(
@@ -31,31 +24,77 @@ impl AsciiRenderer {
         frame: &FrameBuffer,
         cfg: &AppConfig,
         host_set: &mut DcompHostSet,
-        keep_scratch: bool,
+        _keep_scratch: bool,
     ) {
         let (cell_w, cell_h) = cell_dims(cfg.cell_size);
-        if self.cache.ramp != cfg.char_ramp
-            || self.cache.cell_w != cell_w
-            || self.cache.cell_h != cell_h
-        {
-            self.cache = build_glyph_cache(&cfg.char_ramp, cfg.cell_size);
-        }
+        let glyph_count = host_set.ensure_glyph_atlas(&cfg.char_ramp, cell_w, cell_h, || {
+            let cache = build_glyph_cache(&cfg.char_ramp, cfg.cell_size);
+            let count = cache.glyphs.len() as u32;
+            (count, pack_glyph_strip(&cache))
+        });
+        host_set.ensure_media_texture(frame.width, frame.height, &frame.rgba);
+
+        let rot_idx = match cfg.rotation {
+            Rotation::Deg0 => 0.0,
+            Rotation::Deg90 => 1.0,
+            Rotation::Deg180 => 2.0,
+            Rotation::Deg270 => 3.0,
+        };
+        let fit_idx = match cfg.fit_mode {
+            FitMode::Cover => 0.0,
+            FitMode::Contain => 1.0,
+            FitMode::Stretch => 2.0,
+        };
+        let color_idx = if cfg.color_mode == ColorMode::Monochrome {
+            1.0
+        } else {
+            0.0
+        };
 
         for i in 0..host_set.hosts.len() {
-            let sw = host_set.hosts[i].monitor.width;
-            let sh = host_set.hosts[i].monitor.height;
-            let needed = (sw as usize) * (sh as usize);
-            if self.scratch.len() < needed {
-                self.scratch.resize(needed, 0);
-            }
-            render_ascii_buffer(frame, cfg, &self.cache, sw, sh, &mut self.scratch[..needed]);
-            host_set.present_host(i, &self.scratch[..needed]);
-        }
-
-        if !keep_scratch {
-            self.scratch = Vec::new();
+            let sw = host_set.hosts[i].monitor.width.max(1) as f32;
+            let sh = host_set.hosts[i].monitor.height.max(1) as f32;
+            let params: [f32; 20] = [
+                sw,
+                sh,
+                cell_w as f32,
+                cell_h as f32,
+                frame.width.max(1) as f32,
+                frame.height.max(1) as f32,
+                rot_idx,
+                fit_idx,
+                cfg.fg_color[0],
+                cfg.fg_color[1],
+                cfg.fg_color[2],
+                color_idx,
+                cfg.bg_color[0],
+                cfg.bg_color[1],
+                cfg.bg_color[2],
+                glyph_count as f32,
+                cfg.brightness,
+                cfg.contrast,
+                0.0,
+                0.0,
+            ];
+            host_set.present_ascii(i, &params);
         }
     }
+}
+
+fn pack_glyph_strip(cache: &GlyphCache) -> Vec<u8> {
+    let cw = cache.cell_w as usize;
+    let ch = cache.cell_h as usize;
+    let count = cache.glyphs.len().max(1);
+    let strip_w = count * cw;
+    let mut out = vec![0u8; strip_w * ch];
+    for (g_idx, glyph) in cache.glyphs.iter().enumerate() {
+        for y in 0..ch {
+            let src_row = &glyph[y * cw..(y + 1) * cw];
+            let dst_off = y * strip_w + g_idx * cw;
+            out[dst_off..dst_off + cw].copy_from_slice(src_row);
+        }
+    }
+    out
 }
 
 fn cell_dims(cell_size: f32) -> (u32, u32) {
@@ -134,16 +173,17 @@ fn build_glyph_cache_with_font(
     GlyphCache {
         cell_w,
         cell_h,
-        ramp: ramp.to_string(),
         glyphs,
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn rgb_to_bgra_u32(r: u8, g: u8, b: u8) -> u32 {
     0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
+#[allow(dead_code)]
 #[inline]
 fn f32_rgb_to_u8(rgb: [f32; 3]) -> (u8, u8, u8) {
     (
@@ -153,6 +193,7 @@ fn f32_rgb_to_u8(rgb: [f32; 3]) -> (u8, u8, u8) {
     )
 }
 
+#[allow(dead_code)]
 fn map_fit_uv(u: f32, v: f32, screen_w: f32, screen_h: f32, media_w: f32, media_h: f32, fit: FitMode) -> (f32, f32) {
     if fit == FitMode::Stretch {
         return (u, v);
@@ -179,6 +220,7 @@ fn map_fit_uv(u: f32, v: f32, screen_w: f32, screen_h: f32, media_w: f32, media_
     ((u - 0.5) * sx + 0.5, (v - 0.5) * sy + 0.5)
 }
 
+#[allow(dead_code)]
 pub fn render_ascii_buffer(
     frame: &FrameBuffer,
     cfg: &AppConfig,
@@ -238,10 +280,10 @@ pub fn render_ascii_buffer(
                 Rotation::Deg180 => (frame.width - 1 - ex, frame.height - 1 - ey),
                 Rotation::Deg270 => (frame.width - 1 - ey, ex),
             };
-            let pi = ((sy * frame.width + sx) as usize) * 3;
-            let r_f = frame.rgb[pi] as f32 * inv_255;
-            let g_f = frame.rgb[pi + 1] as f32 * inv_255;
-            let b_f = frame.rgb[pi + 2] as f32 * inv_255;
+            let pi = ((sy * frame.width + sx) as usize) * 4;
+            let r_f = frame.rgba[pi] as f32 * inv_255;
+            let g_f = frame.rgba[pi + 1] as f32 * inv_255;
+            let b_f = frame.rgba[pi + 2] as f32 * inv_255;
 
             let luma = 0.2126 * r_f + 0.7152 * g_f + 0.0722 * b_f;
             let adj = ((luma - 0.5) * cfg.contrast + 0.5 + cfg.brightness).clamp(0.0, 1.0);
@@ -299,7 +341,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 2,
             height: 1,
-            rgb: vec![255, 255, 255, 255, 255, 255],
+            rgba: vec![255, 255, 255, 255, 255, 255, 255, 255],
         };
         let cfg = AppConfig {
             color_mode: ColorMode::Monochrome,
@@ -325,7 +367,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 1,
             height: 2,
-            rgb: vec![0, 0, 0, 255, 255, 255],
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
         };
         let cfg = AppConfig {
             color_mode: ColorMode::TrueColor,
@@ -352,6 +394,8 @@ mod tests {
     fn two_pixel_glyph_cache_and_1080p_render_preserve_tonal_range() {
         let cache = build_glyph_cache(" .:-=+*#%@", 2.0);
         assert_eq!((cache.cell_w, cache.cell_h), (2, 4));
+        let strip = pack_glyph_strip(&cache);
+        assert_eq!(strip.len(), cache.glyphs.len() * 2 * 4);
         let sum = |idx: usize| -> u32 { cache.glyphs[idx].iter().map(|&b| b as u32).sum() };
         assert_eq!(sum(0), 0); // space stays empty
         assert!(sum(9) > sum(2)); // '@' has higher density than ':' even at 2x4px
@@ -359,7 +403,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 320,
             height: 180,
-            rgb: vec![200; 320 * 180 * 3],
+            rgba: vec![200; 320 * 180 * 4],
         };
         let cfg = AppConfig {
             cell_size: 2.0,

@@ -35,7 +35,7 @@ struct EngineState {
     pending_host_rebuild: bool,
     pending_tray_refresh: bool,
     last_guard_check: Instant,
-    last_trim_at: Instant,
+    video_trimmed: bool,
     next_frame_at: Instant,
 }
 
@@ -106,7 +106,7 @@ impl EngineState {
             pending_host_rebuild: false,
             pending_tray_refresh: false,
             last_guard_check: now,
-            last_trim_at: now.checked_sub(Duration::from_secs(8)).unwrap_or(now),
+            video_trimmed: false,
             next_frame_at: now,
         })
     }
@@ -175,8 +175,7 @@ impl EngineState {
         };
         if self.player.is_video && self.player.error.is_none() {
             self.video_started_at = Some(Instant::now());
-            let now = Instant::now();
-            self.last_trim_at = now.checked_sub(Duration::from_secs(8)).unwrap_or(now);
+            self.video_trimmed = false;
         } else {
             self.video_started_at = None;
         }
@@ -259,7 +258,9 @@ fn default_placeholder_frame() -> FrameBuffer {
     FrameBuffer {
         width: 2,
         height: 2,
-        rgb: vec![18, 22, 28, 24, 30, 38, 24, 30, 38, 18, 22, 28],
+        rgba: vec![
+            18, 22, 28, 255, 24, 30, 38, 255, 24, 30, 38, 255, 18, 22, 28, 255,
+        ],
     }
 }
 
@@ -343,7 +344,7 @@ fn main() {
 
     let desired_timer_ms = |s: &EngineState| -> u32 {
         if !s.auto_paused && s.player.is_video {
-            (1000 / s.active_config.fps_cap.max(5)).clamp(16, 100)
+            (1000 / s.player.effective_fps.clamp(5, 60)).clamp(16, 100)
         } else {
             200
         }
@@ -534,9 +535,12 @@ fn main() {
         if state.player.is_video
             && !state.auto_paused
             && state.settings.is_none()
-            && now.duration_since(state.last_trim_at) >= Duration::from_secs(10)
+            && !state.video_trimmed
+            && state
+                .video_started_at
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3))
         {
-            state.last_trim_at = now;
+            state.video_trimmed = true;
             win32::trim_working_set();
         }
 
@@ -552,7 +556,7 @@ fn main() {
                     state.player.recycle_frame(frame);
                 }
                 let interval =
-                    Duration::from_secs_f64(1.0 / state.active_config.fps_cap.max(5) as f64);
+                    Duration::from_secs_f64(1.0 / state.player.effective_fps.max(5) as f64);
                 state.next_frame_at = now + interval;
             }
         }

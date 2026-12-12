@@ -6,16 +6,22 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
     HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH,
@@ -91,11 +97,23 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard(handle))
 }
 
+struct GpuTexture2D {
+    width: u32,
+    height: u32,
+    _tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+}
+
 pub struct DcompHostSet {
-    _d3d_device: ID3D11Device,
+    d3d_device: ID3D11Device,
     d3d_ctx: ID3D11DeviceContext,
     _dcomp_dev: IDCompositionDevice,
     parent_hwnd: HWND,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuf: ID3D11Buffer,
+    media_tex: Option<GpuTexture2D>,
+    glyph_tex: Option<(String, u32, u32, u32, GpuTexture2D)>,
     pub hosts: Vec<MonitorSurfaceHost>,
 }
 
@@ -105,37 +123,160 @@ pub struct MonitorSurfaceHost {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
+    rtv: ID3D11RenderTargetView,
     logged_present: bool,
 }
 
+fn create_srv_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    initial_data: &[u8],
+    pitch: u32,
+) -> windows::core::Result<GpuTexture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let sub = D3D11_SUBRESOURCE_DATA {
+        pSysMem: initial_data.as_ptr().cast(),
+        SysMemPitch: pitch,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    let mut srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device.CreateTexture2D(&desc, Some(&sub), Some(&mut tex))?;
+        let tex = tex.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+        let srv = srv.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        Ok(GpuTexture2D {
+            width,
+            height,
+            _tex: tex,
+            srv,
+        })
+    }
+}
+
 impl DcompHostSet {
-    pub fn present_host(&mut self, index: usize, pixels: &[u32]) {
+    pub fn ensure_media_texture(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        let pitch = width.max(1) * 4;
+        if let Some(existing) = &self.media_tex {
+            if existing.width == width && existing.height == height {
+                unsafe {
+                    self.d3d_ctx.UpdateSubresource(
+                        &existing._tex,
+                        0,
+                        None,
+                        rgba.as_ptr().cast(),
+                        pitch,
+                        0,
+                    );
+                }
+                return;
+            }
+        }
+        match create_srv_texture(
+            &self.d3d_device,
+            width,
+            height,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            rgba,
+            pitch,
+        ) {
+            Ok(tex) => self.media_tex = Some(tex),
+            Err(e) => crate::log_runtime(&format!("media texture create failed: {e}")),
+        }
+    }
+
+    pub fn ensure_glyph_atlas(
+        &mut self,
+        ramp: &str,
+        cell_w: u32,
+        cell_h: u32,
+        build_strip: impl FnOnce() -> (u32, Vec<u8>),
+    ) -> u32 {
+        if let Some((r, cw, ch, count, _)) = &self.glyph_tex {
+            if r == ramp && *cw == cell_w && *ch == cell_h {
+                return *count;
+            }
+        }
+        let (count, strip) = build_strip();
+        let tex_w = count.max(1) * cell_w.max(1);
+        match create_srv_texture(
+            &self.d3d_device,
+            tex_w,
+            cell_h.max(1),
+            DXGI_FORMAT_R8_UNORM,
+            &strip,
+            tex_w,
+        ) {
+            Ok(tex) => {
+                self.glyph_tex = Some((ramp.to_string(), cell_w, cell_h, count, tex));
+            }
+            Err(e) => crate::log_runtime(&format!("glyph atlas create failed: {e}")),
+        }
+        count
+    }
+
+    pub fn present_ascii(&mut self, index: usize, params: &[f32; 20]) {
         let Some(host) = self.hosts.get_mut(index) else {
             return;
         };
+        let (Some(media), Some((_, _, _, _, glyph))) = (&self.media_tex, &self.glyph_tex) else {
+            return;
+        };
         let res: windows::core::Result<()> = unsafe {
-            let backbuf: ID3D11Texture2D = match host.swap_chain.GetBuffer(0) {
-                Ok(b) => b,
-                Err(e) => {
-                    crate::log_runtime(&format!("swap_chain.GetBuffer failed: {e}"));
-                    return;
-                }
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: host.monitor.width.max(1) as f32,
+                Height: host.monitor.height.max(1) as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
             };
             self.d3d_ctx.UpdateSubresource(
-                &backbuf,
+                &self.cbuf,
                 0,
                 None,
-                pixels.as_ptr().cast(),
-                host.monitor.width * 4,
+                params.as_ptr().cast(),
+                0,
                 0,
             );
+            let rtvs = [Some(host.rtv.clone())];
+            let srvs = [Some(media.srv.clone()), Some(glyph.srv.clone())];
+            let cbs = [Some(self.cbuf.clone())];
+            self.d3d_ctx.OMSetRenderTargets(Some(&rtvs), None);
+            self.d3d_ctx.RSSetViewports(Some(&[vp]));
+            self.d3d_ctx
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.d3d_ctx.VSSetShader(&self.vs, None);
+            self.d3d_ctx.PSSetShader(&self.ps, None);
+            self.d3d_ctx.PSSetConstantBuffers(0, Some(&cbs));
+            self.d3d_ctx.PSSetShaderResources(0, Some(&srvs));
+            self.d3d_ctx.Draw(3, 0);
+            let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            self.d3d_ctx.PSSetShaderResources(0, Some(&empty_srvs));
             host.swap_chain.Present(0, DXGI_PRESENT(0)).ok()
         };
         if let Err(e) = res {
             crate::log_runtime(&format!("swap_chain.Present failed: {e}"));
         } else if !host.logged_present {
             host.logged_present = true;
-            crate::log_runtime("DirectComposition D3D11 Present succeeded");
+            crate::log_runtime("DirectComposition D3D11 shader Present succeeded");
         }
     }
 
@@ -236,6 +377,32 @@ pub fn create_monitor_hosts() -> Result<(DcompHostSet, String), String> {
         .and_then(|a| unsafe { a.GetParent() })
         .map_err(|e| format!("IDXGIFactory2 lookup failed: {e}"))?;
 
+    let mut vs: Option<ID3D11VertexShader> = None;
+    let mut ps: Option<ID3D11PixelShader> = None;
+    let mut cbuf: Option<ID3D11Buffer> = None;
+    let cbuf_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 80,
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    unsafe {
+        d3d_device
+            .CreateVertexShader(include_bytes!("../assets/ascii_vs.dxbc"), None, Some(&mut vs))
+            .map_err(|e| format!("CreateVertexShader failed: {e}"))?;
+        d3d_device
+            .CreatePixelShader(include_bytes!("../assets/ascii_ps.dxbc"), None, Some(&mut ps))
+            .map_err(|e| format!("CreatePixelShader failed: {e}"))?;
+        d3d_device
+            .CreateBuffer(&cbuf_desc, None, Some(&mut cbuf))
+            .map_err(|e| format!("CreateBuffer failed: {e}"))?;
+    }
+    let vs = vs.ok_or("CreateVertexShader returned none")?;
+    let ps = ps.ok_or("CreatePixelShader returned none")?;
+    let cbuf = cbuf.ok_or("CreateBuffer returned none")?;
+
     let class_name = register_host_class()?;
     let hinst = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
     let mut hosts = Vec::with_capacity(monitors.len());
@@ -317,6 +484,16 @@ pub fn create_monitor_hosts() -> Result<(DcompHostSet, String), String> {
         };
         let swap_chain = unsafe { factory.CreateSwapChainForComposition(&d3d_device, &sc_desc, None) }
             .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+        let rtv = unsafe {
+            let backbuf: ID3D11Texture2D = swap_chain
+                .GetBuffer(0)
+                .map_err(|e| format!("swap_chain.GetBuffer failed: {e}"))?;
+            let mut view: Option<ID3D11RenderTargetView> = None;
+            d3d_device
+                .CreateRenderTargetView(&backbuf, None, Some(&mut view))
+                .map_err(|e| format!("CreateRenderTargetView failed: {e}"))?;
+            view.ok_or("CreateRenderTargetView returned none")?
+        };
         unsafe {
             visual
                 .SetContent(&swap_chain)
@@ -330,6 +507,7 @@ pub fn create_monitor_hosts() -> Result<(DcompHostSet, String), String> {
             _target: target,
             _visual: visual,
             swap_chain,
+            rtv,
             logged_present: false,
         });
     }
@@ -348,10 +526,15 @@ pub fn create_monitor_hosts() -> Result<(DcompHostSet, String), String> {
     );
     Ok((
         DcompHostSet {
-            _d3d_device: d3d_device,
+            d3d_device,
             d3d_ctx,
             _dcomp_dev: dcomp_dev,
             parent_hwnd: host_parent.parent,
+            vs,
+            ps,
+            cbuf,
+            media_tex: None,
+            glyph_tex: None,
             hosts,
         },
         summary,
