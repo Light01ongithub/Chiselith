@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, ColorMode, FitMode, Rotation, WallpaperHistory};
 use std::cell::RefCell;
 use std::ffi::OsStr;
+use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{implement, Error as WinError, IUnknown, Result as WinResult, BSTR, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
     DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -19,37 +20,51 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, GetStockObject, InvalidateRect, LineTo, MoveToEx, PtInRect, ReleaseDC,
-    RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, LOGPIXELSX, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDeviceCaps, GetStockObject, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, PtInRect,
+    ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, SetViewportOrgEx, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DEFAULT_QUALITY, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
+    LOGPIXELSX, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_NULL, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4};
+use windows::Win32::UI::Accessibility::{
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, ProviderOptions,
+    ProviderOptions_ServerSideProvider, UIA_AutomationFocusChangedEventId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_EditControlTypeId, UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_PATTERN_ID, UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId, UiaClientsAreListening, UiaHostProviderFromHwnd,
+    UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, OFN_FILEMUSTEXIST,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GWLP_WNDPROC, HCURSOR, HICON, HTCLIENT, IDC_ARROW, IDC_HAND, SM_CXSCREEN,
-    SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, IsWindow, KillTimer, LoadCursorW, LoadIconW, MoveWindow, PostMessageW,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HCURSOR,
+    HICON, HTCLIENT, IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_TIMER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const EM_SETSEL: u32 = 0x00B1;
+const ID_CONFIRM_TIMER: usize = 301;
 const HIST_PAGE_ROWS: usize = 8;
 
 const RAMP_STANDARD: &str = " .:-=+*#%@";
@@ -219,6 +234,7 @@ enum HitTarget {
     HistoryLoad(usize),
     HistoryScroll,
     HistoryBack,
+    SettingsScroll,
 }
 
 struct UiLayout {
@@ -373,6 +389,64 @@ impl UiLayout {
         (row, chk, del)
     }
 
+    fn hist_adaptive(&self, client_h: i32) -> (RECT, RECT, RECT, RECT, RECT, usize) {
+        let base_h = self.s(CLIENT_H);
+        if client_h >= base_h {
+            return (
+                self.hist_list_card,
+                self.hist_scroll_track,
+                self.hist_scroll_hit,
+                self.hist_back_btn,
+                self.quit_btn,
+                HIST_PAGE_ROWS,
+            );
+        }
+        let btn_top = (client_h - self.s(40)).max(self.hist_bar.bottom + self.s(70));
+        let btn_bottom = btn_top + self.s(33);
+        let back_btn = RECT {
+            top: btn_top,
+            bottom: btn_bottom,
+            ..self.hist_back_btn
+        };
+        let quit_btn = RECT {
+            top: btn_top,
+            bottom: btn_bottom,
+            ..self.quit_btn
+        };
+        let list_card = RECT {
+            bottom: (btn_top - self.s(6)).max(self.hist_list_card.top + self.s(60)),
+            ..self.hist_list_card
+        };
+        let card_inner_h = (list_card.bottom - list_card.top - self.s(32)).max(self.s(57));
+        let vis_rows = ((card_inner_h / self.s(57)).max(1) as usize).min(HIST_PAGE_ROWS);
+        let track_bottom = (list_card.bottom - self.s(28)).max(self.hist_scroll_track.top + self.s(24));
+        let scroll_track = RECT {
+            bottom: track_bottom,
+            ..self.hist_scroll_track
+        };
+        let scroll_hit = RECT {
+            bottom: track_bottom,
+            ..self.hist_scroll_hit
+        };
+        (list_card, scroll_track, scroll_hit, back_btn, quit_btn, vis_rows)
+    }
+
+    fn settings_scroll_tracks(&self, client_h: i32) -> (RECT, RECT) {
+        let track = RECT {
+            left: self.s(470),
+            top: self.divider_y + self.s(6),
+            right: self.s(475),
+            bottom: (client_h - self.s(6)).max(self.divider_y + self.s(30)),
+        };
+        let hit = RECT {
+            left: self.s(465),
+            top: track.top,
+            right: self.s(480),
+            bottom: track.bottom,
+        };
+        (track, hit)
+    }
+
     fn seg_rect(&self, container: RECT, count: usize, index: usize) -> RECT {
         let inset = self.s(2);
         let inner_l = container.left + inset;
@@ -387,7 +461,18 @@ impl UiLayout {
         }
     }
 
-    fn hit_test(&self, x: i32, y: i32, tab: UiTab, hist_len: usize, scroll: usize) -> Option<HitTarget> {
+    #[allow(clippy::too_many_arguments)]
+    fn hit_test(
+        &self,
+        x: i32,
+        y: i32,
+        tab: UiTab,
+        hist_len: usize,
+        hist_scroll: usize,
+        client_h: i32,
+        settings_scroll: i32,
+        settings_max_scroll: i32,
+    ) -> Option<HitTarget> {
         let pt = POINT { x, y };
         let inside = |rc: RECT| unsafe { PtInRect(&rc, pt) }.as_bool();
 
@@ -398,6 +483,7 @@ impl UiLayout {
         }
 
         if tab == UiTab::History {
+            let (_, _, scroll_hit, back_btn, quit_btn, vis_rows) = self.hist_adaptive(client_h);
             if inside(self.hist_select_all) {
                 return Some(HitTarget::HistorySelectAll);
             }
@@ -407,8 +493,8 @@ impl UiLayout {
             if inside(self.hist_clear_all) {
                 return Some(HitTarget::HistoryClearAll);
             }
-            let end = (scroll + HIST_PAGE_ROWS).min(hist_len);
-            for (vis, idx) in (scroll..end).enumerate() {
+            let end = (hist_scroll + vis_rows).min(hist_len);
+            for (vis, idx) in (hist_scroll..end).enumerate() {
                 let (row, chk, del) = self.hist_row_rects(vis);
                 if inside(chk) {
                     return Some(HitTarget::HistoryCheck(idx));
@@ -420,68 +506,84 @@ impl UiLayout {
                     return Some(HitTarget::HistoryLoad(idx));
                 }
             }
-            if hist_len > HIST_PAGE_ROWS && inside(self.hist_scroll_hit) {
+            if hist_len > vis_rows && inside(scroll_hit) {
                 return Some(HitTarget::HistoryScroll);
             }
-            if inside(self.hist_back_btn) {
+            if inside(back_btn) {
                 return Some(HitTarget::HistoryBack);
             }
-            if inside(self.quit_btn) {
+            if inside(quit_btn) {
                 return Some(HitTarget::Quit);
             }
             return None;
         }
 
-        if inside(self.choose_media) {
+        if settings_max_scroll > 0 {
+            let (_, scr_hit) = self.settings_scroll_tracks(client_h);
+            if inside(scr_hit) {
+                return Some(HitTarget::SettingsScroll);
+            }
+        }
+
+        if y <= self.divider_y {
+            return None;
+        }
+        let body_pt = POINT {
+            x,
+            y: y + settings_scroll,
+        };
+        let inside_body = |rc: RECT| unsafe { PtInRect(&rc, body_pt) }.as_bool();
+
+        if inside_body(self.choose_media) {
             return Some(HitTarget::ChooseMedia);
         }
-        if inside(self.clear_media) {
+        if inside_body(self.clear_media) {
             return Some(HitTarget::ClearMedia);
         }
         for i in 0..2 {
-            if inside(self.seg_rect(self.color_seg, 2, i)) {
+            if inside_body(self.seg_rect(self.color_seg, 2, i)) {
                 return Some(HitTarget::ColorMode(i));
             }
         }
-        if inside(self.fg_hit) {
+        if inside_body(self.fg_hit) {
             return Some(HitTarget::FgColor);
         }
-        if inside(self.bg_hit) {
+        if inside_body(self.bg_hit) {
             return Some(HitTarget::BgColor);
         }
         for i in 0..4 {
-            if inside(self.seg_rect(self.ramp_seg, 4, i)) {
+            if inside_body(self.seg_rect(self.ramp_seg, 4, i)) {
                 return Some(HitTarget::RampPreset(i));
             }
         }
         for (i, &rc) in self.slider_hits.iter().enumerate() {
-            if inside(rc) {
+            if inside_body(rc) {
                 return Some(HitTarget::Slider(i));
             }
         }
         for i in 0..3 {
-            if inside(self.seg_rect(self.fit_seg, 3, i)) {
+            if inside_body(self.seg_rect(self.fit_seg, 3, i)) {
                 return Some(HitTarget::FitMode(i));
             }
         }
         for i in 0..4 {
-            if inside(self.seg_rect(self.rot_seg, 4, i)) {
+            if inside_body(self.seg_rect(self.rot_seg, 4, i)) {
                 return Some(HitTarget::Rotation(i));
             }
         }
-        if inside(self.toggle_hit) {
+        if inside_body(self.toggle_hit) {
             return Some(HitTarget::AutoPause);
         }
-        if inside(self.startup_hit) {
+        if inside_body(self.startup_hit) {
             return Some(HitTarget::StartWithWindows);
         }
-        if inside(self.apply_btn) {
+        if inside_body(self.apply_btn) {
             return Some(HitTarget::Apply);
         }
-        if inside(self.reset_btn) {
+        if inside_body(self.reset_btn) {
             return Some(HitTarget::Reset);
         }
-        if inside(self.quit_btn) {
+        if inside_body(self.quit_btn) {
             return Some(HitTarget::Quit);
         }
         None
@@ -520,6 +622,10 @@ struct WindowState {
     keyboard_nav: bool,
     active_slider: Option<usize>,
     scrolling_history: bool,
+    scrolling_settings: bool,
+    client_h: i32,
+    settings_scroll: i32,
+    settings_max_scroll: i32,
     confirm_clear_until: Option<Instant>,
 }
 
@@ -568,17 +674,18 @@ impl SettingsWindow {
         let style = WINDOW_STYLE(
             WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
         );
+        let ideal_client_h = layout.s(CLIENT_H);
         let mut win_rc = RECT {
             left: 0,
             top: 0,
             right: layout.s(CLIENT_W),
-            bottom: layout.s(CLIENT_H),
+            bottom: ideal_client_h,
         };
         unsafe {
             let _ = AdjustWindowRectEx(&mut win_rc, style, false, WINDOW_EX_STYLE(0));
         }
         let win_w = win_rc.right - win_rc.left;
-        let win_h = win_rc.bottom - win_rc.top;
+        let ideal_win_h = win_rc.bottom - win_rc.top;
         let mut work = RECT::default();
         let has_work = unsafe {
             SystemParametersInfoW(
@@ -599,6 +706,11 @@ impl SettingsWindow {
                 bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
             }
         };
+        let work_h = (work.bottom - work.top).max(layout.s(260));
+        let win_h = ideal_win_h.min(work_h);
+        let non_client_h = (ideal_win_h - ideal_client_h).max(0);
+        let client_h = (win_h - non_client_h).max(layout.s(200));
+        let settings_max_scroll = (ideal_client_h - client_h).max(0);
         let (pos_x, pos_y) = center_in_work_area(work, win_w, win_h);
 
         let font_title = make_ui_font(layout.s(17), FW_SEMIBOLD.0 as i32, "Segoe UI");
@@ -647,6 +759,10 @@ impl SettingsWindow {
             keyboard_nav: false,
             active_slider: None,
             scrolling_history: false,
+            scrolling_settings: false,
+            client_h,
+            settings_scroll: 0,
+            settings_max_scroll,
             confirm_clear_until: None,
         });
         let state_ptr = Box::into_raw(state);
@@ -728,7 +844,8 @@ impl SettingsWindow {
             let st = &mut *self.state_ptr;
             st.history = history.clone();
             st.selected_history = vec![false; st.history.entries.len()];
-            let max_scroll = st.history.entries.len().saturating_sub(HIST_PAGE_ROWS);
+            let (_, _, _, _, _, vis_rows) = st.layout.hist_adaptive(st.client_h);
+            let max_scroll = st.history.entries.len().saturating_sub(vis_rows);
             st.history_scroll = st.history_scroll.min(max_scroll);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -865,17 +982,53 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_DESTROY => LRESULT(0),
+        WM_GETOBJECT => {
+            if lparam.0 as i32 == UiaRootObjectId {
+                let provider: IRawElementProviderSimple = SettingsUiaProvider {
+                    hwnd_raw: hwnd.0 as isize,
+                }
+                .into();
+                return UiaReturnRawElementProvider(hwnd, wparam, lparam, &provider);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam.0 == ID_CONFIRM_TIMER {
+                st.confirm_clear_until = None;
+                let _ = KillTimer(Some(hwnd), ID_CONFIRM_TIMER);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), ID_CONFIRM_TIMER);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
-                    let cursor_id = if st
-                        .layout
-                        .hit_test(pt.x, pt.y, st.tab, st.history.entries.len(), st.history_scroll)
-                        .is_some()
+                    let hit = st.layout.hit_test(
+                        pt.x,
+                        pt.y,
+                        st.tab,
+                        st.history.entries.len(),
+                        st.history_scroll,
+                        st.client_h,
+                        st.settings_scroll,
+                        st.settings_max_scroll,
+                    );
+                    let missing_body = matches!(
+                        hit,
+                        Some(HitTarget::HistoryLoad(idx))
+                            if st.history.entries.get(idx).is_some_and(|e| !e.path.is_file())
+                    );
+                    let cursor_id = if (hit.is_some() && !missing_body)
                         || st.active_slider.is_some()
+                        || st.scrolling_history
+                        || st.scrolling_settings
                     {
                         IDC_HAND
                     } else {
@@ -931,17 +1084,33 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             if st.scrolling_history {
+                let (_, scroll_track, _, _, _, vis_rows) = st.layout.hist_adaptive(st.client_h);
                 st.history_scroll = scroll_from_y(
-                    st.layout.hist_scroll_track,
+                    scroll_track,
                     y,
                     st.history.entries.len(),
+                    vis_rows,
                 );
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
-            let new_hover =
-                st.layout
-                    .hit_test(x, y, st.tab, st.history.entries.len(), st.history_scroll);
+            if st.scrolling_settings {
+                let (scr_track, _) = st.layout.settings_scroll_tracks(st.client_h);
+                st.settings_scroll = settings_scroll_from_y(scr_track, y, st.settings_max_scroll);
+                sync_ramp_edit_pos(st);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            let new_hover = st.layout.hit_test(
+                x,
+                y,
+                st.tab,
+                st.history.entries.len(),
+                st.history_scroll,
+                st.client_h,
+                st.settings_scroll,
+                st.settings_max_scroll,
+            );
             if new_hover != st.hover {
                 st.hover = new_hover;
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -949,14 +1118,26 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             if st.tab == UiTab::History {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                let max_scroll = st.history.entries.len().saturating_sub(HIST_PAGE_ROWS);
+                let (_, _, _, _, _, vis_rows) = st.layout.hist_adaptive(st.client_h);
+                let max_scroll = st.history.entries.len().saturating_sub(vis_rows);
                 if delta < 0 {
                     st.history_scroll = (st.history_scroll + 1).min(max_scroll);
                 } else if delta > 0 {
                     st.history_scroll = st.history_scroll.saturating_sub(1);
                 }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            if st.tab == UiTab::Settings && st.settings_max_scroll > 0 {
+                let step = st.layout.s(36);
+                st.settings_scroll = if delta < 0 {
+                    (st.settings_scroll + step).min(st.settings_max_scroll)
+                } else {
+                    (st.settings_scroll - step).max(0)
+                };
+                sync_ramp_edit_pos(st);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
@@ -966,11 +1147,19 @@ unsafe extern "system" fn settings_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             st.keyboard_nav = false;
-            let hit =
-                st.layout
-                    .hit_test(x, y, st.tab, st.history.entries.len(), st.history_scroll);
+            let hit = st.layout.hit_test(
+                x,
+                y,
+                st.tab,
+                st.history.entries.len(),
+                st.history_scroll,
+                st.client_h,
+                st.settings_scroll,
+                st.settings_max_scroll,
+            );
             if hit != Some(HitTarget::HistoryClearAll) {
                 st.confirm_clear_until = None;
+                let _ = KillTimer(Some(hwnd), ID_CONFIRM_TIMER);
             }
             st.pressed = hit;
             if let Some(HitTarget::Slider(idx)) = hit {
@@ -981,11 +1170,20 @@ unsafe extern "system" fn settings_wnd_proc(
             } else if hit == Some(HitTarget::HistoryScroll) {
                 st.scrolling_history = true;
                 let _ = SetCapture(hwnd);
+                let (_, scroll_track, _, _, _, vis_rows) = st.layout.hist_adaptive(st.client_h);
                 st.history_scroll = scroll_from_y(
-                    st.layout.hist_scroll_track,
+                    scroll_track,
                     y,
                     st.history.entries.len(),
+                    vis_rows,
                 );
+                let _ = SetFocus(Some(hwnd));
+            } else if hit == Some(HitTarget::SettingsScroll) {
+                st.scrolling_settings = true;
+                let _ = SetCapture(hwnd);
+                let (scr_track, _) = st.layout.settings_scroll_tracks(st.client_h);
+                st.settings_scroll = settings_scroll_from_y(scr_track, y, st.settings_max_scroll);
+                sync_ramp_edit_pos(st);
                 let _ = SetFocus(Some(hwnd));
             } else if hit.is_some() {
                 let _ = SetFocus(Some(hwnd));
@@ -1004,10 +1202,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 st.scrolling_history = false;
                 let _ = ReleaseCapture();
             }
+            if st.scrolling_settings {
+                st.scrolling_settings = false;
+                let _ = ReleaseCapture();
+            }
             let pressed = st.pressed.take();
-            let hit =
-                st.layout
-                    .hit_test(x, y, st.tab, st.history.entries.len(), st.history_scroll);
+            let hit = st.layout.hit_test(
+                x,
+                y,
+                st.tab,
+                st.history.entries.len(),
+                st.history_scroll,
+                st.client_h,
+                st.settings_scroll,
+                st.settings_max_scroll,
+            );
             if pressed.is_some() && pressed == hit {
                 if let Some(target) = hit {
                     handle_click(hwnd, st, target);
@@ -1053,32 +1262,27 @@ unsafe fn emit_preview(st: &mut WindowState) {
     }
 }
 
-unsafe fn switch_tab(st: &mut WindowState, tab: UiTab) {
+unsafe fn switch_tab(hwnd: HWND, st: &mut WindowState, tab: UiTab) {
     st.tab = tab;
     st.hover = None;
     st.pressed = None;
     st.confirm_clear_until = None;
+    let _ = KillTimer(Some(hwnd), ID_CONFIRM_TIMER);
     st.scrolling_history = false;
+    st.scrolling_settings = false;
     if !matches!(st.focused, Some(HitTarget::Tab(_))) {
         st.focused = None;
     }
-    if !st.ramp_edit.0.is_null() {
-        let cmd = if tab == UiTab::Settings {
-            SW_SHOW
-        } else {
-            SW_HIDE
-        };
-        let _ = ShowWindow(st.ramp_edit, cmd);
-    }
+    sync_ramp_edit_pos(st);
 }
 
 unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
     match target {
         HitTarget::Tab(i) => {
-            switch_tab(st, if i == 0 { UiTab::Settings } else { UiTab::History });
+            switch_tab(hwnd, st, if i == 0 { UiTab::Settings } else { UiTab::History });
         }
         HitTarget::HistoryBack => {
-            switch_tab(st, UiTab::Settings);
+            switch_tab(hwnd, st, UiTab::Settings);
         }
         HitTarget::ChooseMedia => {
             if let Some(path) = spawn_file_picker() {
@@ -1135,7 +1339,10 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
                 }
             }
         },
-        HitTarget::RampEdit | HitTarget::Slider(_) | HitTarget::HistoryScroll => {}
+        HitTarget::RampEdit
+        | HitTarget::Slider(_)
+        | HitTarget::HistoryScroll
+        | HitTarget::SettingsScroll => {}
         HitTarget::FitMode(i) => {
             st.draft.fit_mode = match i {
                 0 => FitMode::Cover,
@@ -1213,9 +1420,11 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
                     .is_some_and(|deadline| Instant::now() < deadline);
                 if confirmed {
                     st.confirm_clear_until = None;
+                    let _ = KillTimer(Some(hwnd), ID_CONFIRM_TIMER);
                     UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::ClearHistory));
                 } else {
                     st.confirm_clear_until = Some(Instant::now() + Duration::from_secs(4));
+                    let _ = SetTimer(Some(hwnd), ID_CONFIRM_TIMER, 4000, None);
                 }
             }
         }
@@ -1236,7 +1445,7 @@ unsafe fn handle_click(hwnd: HWND, st: &mut WindowState, target: HitTarget) {
                     st.custom_mode_pinned = classify_ramp(&st.draft.char_ramp) == RampPreset::Custom;
                     let ramp = st.draft.char_ramp.clone();
                     set_ramp_text(st, &ramp);
-                    switch_tab(st, UiTab::Settings);
+                    switch_tab(hwnd, st, UiTab::Settings);
                     let cfg = st.draft.clone();
                     st.last_preview_sent = cfg.clone();
                     UI_EVENTS.with(|q| q.borrow_mut().push(UiEvent::Apply(Box::new(cfg))));
@@ -1298,6 +1507,10 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         paint_history_tab(hdc, st);
         return;
     }
+
+    let saved_dc = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, 0, l.divider_y + 1, client.right, client.bottom);
+    let _ = SetViewportOrgEx(hdc, 0, -st.settings_scroll, None);
 
     // Cards background
     for card in l.cards {
@@ -1409,10 +1622,24 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         rgb_to_colorref(st.draft.fg_color),
         if st.hover == Some(HitTarget::FgColor) {
             C_ACCENT
+        } else if fg_dim {
+            C_RECESSED_BORDER
         } else {
             C_BTN_BORDER
         },
     );
+    if fg_dim {
+        // Muted diagonal slash cues that Glyph Color applies once Monochrome is active.
+        draw_stroke(
+            hdc,
+            &[
+                (l.fg_swatch.left + l.s(4), l.fg_swatch.bottom - l.s(4)),
+                (l.fg_swatch.right - l.s(4), l.fg_swatch.top + l.s(4)),
+            ],
+            2,
+            C_CARD,
+        );
+    }
     draw_round_rect(
         hdc,
         l.fg_hex,
@@ -1476,6 +1703,20 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
 
     // 3. ASCII Character Set
     draw_card_title(hdc, st, l.cards[2], "ASCII Character Set");
+    let ramp_hint_rc = RECT {
+        left: l.cards[2].left + l.s(190),
+        top: l.cards[2].top + l.s(6),
+        right: l.cards[2].right - l.s(12),
+        bottom: l.cards[2].top + l.s(22),
+    };
+    draw_text(
+        hdc,
+        ramp_hint_rc,
+        "dark \u{2192} bright",
+        st.font_small,
+        C_DIM,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
     draw_row_label(
         hdc,
         st,
@@ -1761,6 +2002,35 @@ unsafe fn paint_window(hdc: HDC, st: &WindowState, client: RECT) {
         C_TEXT,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
+
+    let _ = RestoreDC(hdc, saved_dc);
+
+    if st.settings_max_scroll > 0 {
+        let (scr_track, _) = l.settings_scroll_tracks(st.client_h);
+        let total_span = (l.s(CLIENT_H)).max(1) as f32;
+        let thumb_h = ((scr_track.bottom - scr_track.top) as f32
+            * (st.client_h as f32 / total_span))
+            .round() as i32;
+        let track_h = (scr_track.bottom - scr_track.top).max(1);
+        let thumb_h = thumb_h.clamp(24, track_h);
+        let travel = (track_h - thumb_h).max(0);
+        let top = scr_track.top
+            + ((travel as f32 * st.settings_scroll as f32 / st.settings_max_scroll as f32)
+                .round() as i32);
+        let thumb = RECT {
+            left: scr_track.left,
+            top,
+            right: scr_track.right,
+            bottom: (top + thumb_h).min(scr_track.bottom),
+        };
+        draw_round_rect(hdc, scr_track, l.s(3), C_RECESSED, C_RECESSED);
+        let thumb_col = if st.scrolling_settings || st.hover == Some(HitTarget::SettingsScroll) {
+            C_ACCENT_LIGHT
+        } else {
+            C_DIM
+        };
+        draw_round_rect(hdc, thumb, l.s(3), thumb_col, thumb_col);
+    }
 }
 
 unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
@@ -1864,13 +2134,16 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    draw_round_rect(hdc, l.hist_list_card, l.s(10), C_CARD, C_CARD_BORDER);
+    let (list_card, scroll_track, _, back_btn, quit_btn, vis_rows) =
+        l.hist_adaptive(st.client_h);
+    draw_round_rect(hdc, list_card, l.s(10), C_CARD, C_CARD_BORDER);
     if total == 0 {
+        let empty_top = list_card.top + ((list_card.bottom - list_card.top) / 3).max(l.s(40));
         let empty_rc = RECT {
-            left: l.hist_list_card.left + l.s(20),
-            top: l.hist_list_card.top + l.s(150),
-            right: l.hist_list_card.right - l.s(20),
-            bottom: l.hist_list_card.top + l.s(180),
+            left: list_card.left + l.s(20),
+            top: empty_top,
+            right: list_card.right - l.s(20),
+            bottom: empty_top + l.s(30),
         };
         draw_text(
             hdc,
@@ -1895,7 +2168,7 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     } else {
-        let end = (st.history_scroll + HIST_PAGE_ROWS).min(total);
+        let end = (st.history_scroll + vis_rows).min(total);
         for (vis, idx) in (st.history_scroll..end).enumerate() {
             let entry = &st.history.entries[idx];
             let (row, chk, del) = l.hist_row_rects(vis);
@@ -2027,9 +2300,9 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
             draw_stroke(hdc, &[(cx + d, cy - d), (cx - d, cy + d)], 1, x_col);
         }
 
-        if total > HIST_PAGE_ROWS {
-            let thumb = scrollbar_thumb_rect(l.hist_scroll_track, st.history_scroll, total);
-            draw_round_rect(hdc, l.hist_scroll_track, l.s(4), C_RECESSED, C_RECESSED);
+        if total > vis_rows {
+            let thumb = scrollbar_thumb_rect(scroll_track, st.history_scroll, total, vis_rows);
+            draw_round_rect(hdc, scroll_track, l.s(4), C_RECESSED, C_RECESSED);
             let thumb_col = if st.scrolling_history || st.hover == Some(HitTarget::HistoryScroll) {
                 C_ACCENT_LIGHT
             } else {
@@ -2038,10 +2311,10 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
             draw_round_rect(hdc, thumb, l.s(4), thumb_col, thumb_col);
 
             let foot_rc = RECT {
-                left: l.hist_list_card.left + l.s(12),
-                top: l.hist_list_card.bottom - l.s(24),
-                right: l.hist_list_card.right - l.s(12),
-                bottom: l.hist_list_card.bottom - l.s(4),
+                left: list_card.left + l.s(12),
+                top: list_card.bottom - l.s(24),
+                right: list_card.right - l.s(12),
+                bottom: list_card.bottom - l.s(4),
             };
             draw_text(
                 hdc,
@@ -2063,11 +2336,11 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
     } else {
         C_BTN
     };
-    draw_round_rect(hdc, l.hist_back_btn, l.s(8), back_bg, C_BTN_BORDER);
-    draw_focus_ring(hdc, st, HitTarget::HistoryBack, l.hist_back_btn, l.s(8));
+    draw_round_rect(hdc, back_btn, l.s(8), back_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::HistoryBack, back_btn, l.s(8));
     draw_text(
         hdc,
-        l.hist_back_btn,
+        back_btn,
         "Back to Settings",
         st.font_normal,
         C_TEXT,
@@ -2079,11 +2352,11 @@ unsafe fn paint_history_tab(hdc: HDC, st: &WindowState) {
     } else {
         C_BTN
     };
-    draw_round_rect(hdc, l.quit_btn, l.s(8), quit_bg, C_BTN_BORDER);
-    draw_focus_ring(hdc, st, HitTarget::Quit, l.quit_btn, l.s(8));
+    draw_round_rect(hdc, quit_btn, l.s(8), quit_bg, C_BTN_BORDER);
+    draw_focus_ring(hdc, st, HitTarget::Quit, quit_btn, l.s(8));
     draw_text(
         hdc,
-        l.quit_btn,
+        quit_btn,
         "Quit Engine",
         st.font_normal,
         C_TEXT,
@@ -2230,10 +2503,15 @@ unsafe fn draw_row_label_color(
     text: &str,
     color: COLORREF,
 ) {
+    let right = if x < st.layout.s(134) {
+        st.layout.s(134)
+    } else {
+        st.layout.bg_swatch.left - st.layout.s(6)
+    };
     let rc = RECT {
         left: x,
         top: y,
-        right: st.layout.s(134),
+        right,
         bottom: y + h,
     };
     draw_text(
@@ -2714,8 +2992,8 @@ unsafe fn draw_brand_badge(hdc: HDC, badge: RECT, unit: i32) {
     );
 }
 
-fn scroll_from_y(track: RECT, y: i32, total: usize) -> usize {
-    let max_scroll = total.saturating_sub(HIST_PAGE_ROWS);
+fn scroll_from_y(track: RECT, y: i32, total: usize, vis_rows: usize) -> usize {
+    let max_scroll = total.saturating_sub(vis_rows);
     if max_scroll == 0 {
         return 0;
     }
@@ -2724,13 +3002,13 @@ fn scroll_from_y(track: RECT, y: i32, total: usize) -> usize {
     (t * max_scroll as f32).round() as usize
 }
 
-fn scrollbar_thumb_rect(track: RECT, scroll: usize, total: usize) -> RECT {
+fn scrollbar_thumb_rect(track: RECT, scroll: usize, total: usize, vis_rows: usize) -> RECT {
     let track_h = (track.bottom - track.top).max(1);
-    let max_scroll = total.saturating_sub(HIST_PAGE_ROWS);
+    let max_scroll = total.saturating_sub(vis_rows);
     if max_scroll == 0 {
         return track;
     }
-    let thumb_h = ((track_h as f32 * HIST_PAGE_ROWS as f32 / total as f32).round() as i32)
+    let thumb_h = ((track_h as f32 * vis_rows as f32 / total as f32).round() as i32)
         .clamp(24, track_h);
     let travel = (track_h - thumb_h).max(0);
     let top = track.top + ((travel as f32 * scroll as f32 / max_scroll as f32).round() as i32);
@@ -2739,6 +3017,362 @@ fn scrollbar_thumb_rect(track: RECT, scroll: usize, total: usize) -> RECT {
         top,
         right: track.right,
         bottom: (top + thumb_h).min(track.bottom),
+    }
+}
+
+fn settings_scroll_from_y(track: RECT, y: i32, max_scroll: i32) -> i32 {
+    if max_scroll <= 0 {
+        return 0;
+    }
+    let h = (track.bottom - track.top).max(1);
+    let t = ((y - track.top) as f32 / h as f32).clamp(0.0, 1.0);
+    (t * max_scroll as f32).round() as i32
+}
+
+unsafe fn sync_ramp_edit_pos(st: &WindowState) {
+    if st.ramp_edit.0.is_null() {
+        return;
+    }
+    let rc = st.layout.ramp_edit;
+    let top = rc.top - st.settings_scroll;
+    let bottom = rc.bottom - st.settings_scroll;
+    let visible = st.tab == UiTab::Settings
+        && top > st.layout.divider_y + st.layout.s(2)
+        && bottom <= st.client_h;
+    if visible {
+        let _ = MoveWindow(
+            st.ramp_edit,
+            rc.left,
+            top,
+            rc.right - rc.left,
+            bottom - top,
+            true,
+        );
+        let _ = ShowWindow(st.ramp_edit, SW_SHOW);
+    } else {
+        let _ = ShowWindow(st.ramp_edit, SW_HIDE);
+    }
+}
+
+fn focus_y_span(l: &UiLayout, target: HitTarget) -> Option<(i32, i32)> {
+    let rc = match target {
+        HitTarget::ChooseMedia => l.choose_media,
+        HitTarget::ClearMedia => l.clear_media,
+        HitTarget::ColorMode(_) => l.color_seg,
+        HitTarget::FgColor => l.fg_hit,
+        HitTarget::BgColor => l.bg_hit,
+        HitTarget::RampPreset(_) => l.ramp_seg,
+        HitTarget::RampEdit => l.ramp_frame,
+        HitTarget::Slider(i) => *l.slider_hits.get(i)?,
+        HitTarget::FitMode(_) => l.fit_seg,
+        HitTarget::Rotation(_) => l.rot_seg,
+        HitTarget::AutoPause => l.toggle_hit,
+        HitTarget::StartWithWindows => l.startup_hit,
+        HitTarget::Apply => l.apply_btn,
+        HitTarget::Reset => l.reset_btn,
+        HitTarget::Quit => l.quit_btn,
+        _ => return None,
+    };
+    Some((rc.top, rc.bottom))
+}
+
+fn ensure_focus_visible(st: &mut WindowState, target: HitTarget) {
+    if st.tab != UiTab::Settings || st.settings_max_scroll <= 0 {
+        return;
+    }
+    let Some((top, bottom)) = focus_y_span(&st.layout, target) else {
+        return;
+    };
+    let pad = st.layout.s(8);
+    let min_vis_top = st.layout.divider_y + st.settings_scroll + pad;
+    let max_vis_bottom = st.client_h + st.settings_scroll - pad;
+    if top < min_vis_top {
+        st.settings_scroll = (top - st.layout.divider_y - pad).clamp(0, st.settings_max_scroll);
+    } else if bottom > max_vis_bottom {
+        st.settings_scroll = (bottom - st.client_h + pad).clamp(0, st.settings_max_scroll);
+    }
+}
+
+fn describe_focus_target(st: &WindowState, target: Option<HitTarget>) -> (i32, String, String) {
+    let Some(t) = target else {
+        return (
+            UIA_WindowControlTypeId.0,
+            "Chiselith Settings".to_string(),
+            st.status_text.clone(),
+        );
+    };
+    match t {
+        HitTarget::Tab(_) => (
+            UIA_TabControlTypeId.0,
+            "View Tab".to_string(),
+            if st.tab == UiTab::Settings {
+                "Settings"
+            } else {
+                "History"
+            }
+            .to_string(),
+        ),
+        HitTarget::ChooseMedia => (
+            UIA_ButtonControlTypeId.0,
+            "Choose Media".to_string(),
+            st.media_error
+                .clone()
+                .unwrap_or_else(|| format_media_summary(st.draft.media_path.as_deref())),
+        ),
+        HitTarget::ClearMedia => (
+            UIA_ButtonControlTypeId.0,
+            "Clear Media".to_string(),
+            String::new(),
+        ),
+        HitTarget::ColorMode(_) => (
+            UIA_TabControlTypeId.0,
+            "Color Mode".to_string(),
+            if st.draft.color_mode == ColorMode::TrueColor {
+                "True Color"
+            } else {
+                "Monochrome"
+            }
+            .to_string(),
+        ),
+        HitTarget::FgColor => (
+            UIA_ButtonControlTypeId.0,
+            if st.draft.color_mode == ColorMode::TrueColor {
+                "Glyph Color (switches to Monochrome)".to_string()
+            } else {
+                "Glyph Color".to_string()
+            },
+            rgb_hex(st.draft.fg_color),
+        ),
+        HitTarget::BgColor => (
+            UIA_ButtonControlTypeId.0,
+            "Background Color".to_string(),
+            rgb_hex(st.draft.bg_color),
+        ),
+        HitTarget::RampPreset(_) => (
+            UIA_TabControlTypeId.0,
+            "Ramp Type".to_string(),
+            match classify_ramp(&st.draft.char_ramp) {
+                RampPreset::Standard => "Standard",
+                RampPreset::Dense => "Dense",
+                RampPreset::Blocks => "Blocks",
+                RampPreset::Custom => "Custom",
+            }
+            .to_string(),
+        ),
+        HitTarget::RampEdit => (
+            UIA_EditControlTypeId.0,
+            "Character Ramp (dark to bright)".to_string(),
+            st.draft.char_ramp.clone(),
+        ),
+        HitTarget::Slider(0) => (
+            UIA_SliderControlTypeId.0,
+            "Cell Size".to_string(),
+            format!("{} px", st.draft.cell_size.round() as i32),
+        ),
+        HitTarget::Slider(1) => (
+            UIA_SliderControlTypeId.0,
+            "Brightness".to_string(),
+            format!("{:+.2}", st.draft.brightness),
+        ),
+        HitTarget::Slider(2) => (
+            UIA_SliderControlTypeId.0,
+            "Contrast".to_string(),
+            format!("{:.2}x", st.draft.contrast),
+        ),
+        HitTarget::Slider(_) => (
+            UIA_SliderControlTypeId.0,
+            "Video FPS".to_string(),
+            format!("{} fps", st.draft.fps_cap),
+        ),
+        HitTarget::FitMode(_) => (
+            UIA_TabControlTypeId.0,
+            "Fit Mode".to_string(),
+            match st.draft.fit_mode {
+                FitMode::Cover => "Cover",
+                FitMode::Contain => "Contain",
+                FitMode::Stretch => "Stretch",
+            }
+            .to_string(),
+        ),
+        HitTarget::Rotation(_) => (
+            UIA_TabControlTypeId.0,
+            "Rotation".to_string(),
+            match st.draft.rotation {
+                Rotation::Deg0 => "0 degrees",
+                Rotation::Deg90 => "90 degrees",
+                Rotation::Deg180 => "180 degrees",
+                Rotation::Deg270 => "270 degrees",
+            }
+            .to_string(),
+        ),
+        HitTarget::AutoPause => (
+            UIA_CheckBoxControlTypeId.0,
+            "Auto-pause on fullscreen app or lock".to_string(),
+            if st.draft.auto_pause { "On" } else { "Off" }.to_string(),
+        ),
+        HitTarget::StartWithWindows => (
+            UIA_CheckBoxControlTypeId.0,
+            "Start with Windows (minimized in tray)".to_string(),
+            if st.start_with_windows { "On" } else { "Off" }.to_string(),
+        ),
+        HitTarget::Apply => (
+            UIA_ButtonControlTypeId.0,
+            "Apply Settings".to_string(),
+            String::new(),
+        ),
+        HitTarget::Reset => (
+            UIA_ButtonControlTypeId.0,
+            "Reset Style".to_string(),
+            String::new(),
+        ),
+        HitTarget::Quit => (
+            UIA_ButtonControlTypeId.0,
+            "Quit Engine".to_string(),
+            String::new(),
+        ),
+        HitTarget::HistorySelectAll => (
+            UIA_ButtonControlTypeId.0,
+            "Select All History".to_string(),
+            String::new(),
+        ),
+        HitTarget::HistoryDeleteSelected => (
+            UIA_ButtonControlTypeId.0,
+            "Delete Selected History".to_string(),
+            String::new(),
+        ),
+        HitTarget::HistoryClearAll => (
+            UIA_ButtonControlTypeId.0,
+            if st.confirm_clear_until.is_some_and(|d| Instant::now() < d) {
+                "Confirm Clear History".to_string()
+            } else {
+                "Clear History".to_string()
+            },
+            String::new(),
+        ),
+        HitTarget::HistoryLoad(idx) => {
+            let name = st
+                .history
+                .entries
+                .get(idx)
+                .and_then(|e| e.path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("Wallpaper");
+            let checked = st.selected_history.get(idx).copied().unwrap_or(false);
+            (
+                UIA_ListItemControlTypeId.0,
+                name.to_string(),
+                if checked { "Selected" } else { "Unselected" }.to_string(),
+            )
+        }
+        HitTarget::HistoryBack => (
+            UIA_ButtonControlTypeId.0,
+            "Back to Settings".to_string(),
+            String::new(),
+        ),
+        HitTarget::HistoryCheck(idx) => (
+            UIA_CheckBoxControlTypeId.0,
+            format!("Select item {}", idx + 1),
+            String::new(),
+        ),
+        HitTarget::HistoryDeleteOne(idx) => (
+            UIA_ButtonControlTypeId.0,
+            format!("Delete item {}", idx + 1),
+            String::new(),
+        ),
+        HitTarget::HistoryScroll | HitTarget::SettingsScroll => (
+            UIA_SliderControlTypeId.0,
+            "Scrollbar".to_string(),
+            String::new(),
+        ),
+    }
+}
+
+fn variant_bstr(s: &str) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BSTR,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 {
+                    bstrVal: ManuallyDrop::new(BSTR::from(s)),
+                },
+            }),
+        },
+    }
+}
+
+fn variant_i4(v: i32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_I4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { lVal: v },
+            }),
+        },
+    }
+}
+
+#[implement(IRawElementProviderSimple)]
+struct SettingsUiaProvider {
+    hwnd_raw: isize,
+}
+
+impl IRawElementProviderSimple_Impl for SettingsUiaProvider_Impl {
+    fn ProviderOptions(&self) -> WinResult<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider)
+    }
+
+    fn GetPatternProvider(&self, _patternid: UIA_PATTERN_ID) -> WinResult<IUnknown> {
+        Err(WinError::from_hresult(E_FAIL))
+    }
+
+    fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> WinResult<VARIANT> {
+        unsafe {
+            let hwnd = HWND(self.hwnd_raw as *mut _);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err(WinError::from_hresult(E_FAIL));
+            }
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
+            if ptr.is_null() {
+                return Err(WinError::from_hresult(E_FAIL));
+            }
+            let st = &*ptr;
+            let (ctrl_type, name, value) = describe_focus_target(st, st.focused);
+            if propertyid == UIA_ControlTypePropertyId {
+                return Ok(variant_i4(ctrl_type));
+            }
+            if propertyid == UIA_NamePropertyId {
+                let full = if value.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {value}")
+                };
+                return Ok(variant_bstr(&full));
+            }
+            if propertyid == UIA_ValueValuePropertyId {
+                return Ok(variant_bstr(&value));
+            }
+            Ok(VARIANT::default())
+        }
+    }
+
+    fn HostRawElementProvider(&self) -> WinResult<IRawElementProviderSimple> {
+        unsafe { UiaHostProviderFromHwnd(HWND(self.hwnd_raw as *mut _)) }
+    }
+}
+
+unsafe fn notify_uia_focus(hwnd: HWND) {
+    if UiaClientsAreListening().as_bool() {
+        let provider: IRawElementProviderSimple = SettingsUiaProvider {
+            hwnd_raw: hwnd.0 as isize,
+        }
+        .into();
+        let _ = UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
     }
 }
 
@@ -2803,11 +3437,14 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
             None => ring[0],
         };
         st.focused = Some(next);
+        ensure_focus_visible(st, next);
+        sync_ramp_edit_pos(st);
         if next == HitTarget::RampEdit && !st.ramp_edit.0.is_null() {
             let _ = SetFocus(Some(st.ramp_edit));
         } else {
             let _ = SetFocus(Some(hwnd));
         }
+        notify_uia_focus(hwnd);
         return true;
     }
 
@@ -2846,14 +3483,16 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                 } else {
                     UiTab::Settings
                 };
-                switch_tab(st, next_tab);
+                switch_tab(hwnd, st, next_tab);
                 st.focused = Some(HitTarget::Tab(0));
+                notify_uia_focus(hwnd);
                 return true;
             }
             Some(HitTarget::ColorMode(_)) => {
                 let cur = i32::from(st.draft.color_mode == ColorMode::Monochrome);
                 let next = (cur + step).rem_euclid(2) as usize;
                 handle_click(hwnd, st, HitTarget::ColorMode(next));
+                notify_uia_focus(hwnd);
                 return true;
             }
             Some(HitTarget::RampPreset(_)) => {
@@ -2865,6 +3504,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                 };
                 let next = (cur + step).rem_euclid(4) as usize;
                 handle_click(hwnd, st, HitTarget::RampPreset(next));
+                notify_uia_focus(hwnd);
                 return true;
             }
             Some(HitTarget::FitMode(_)) => {
@@ -2875,6 +3515,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                 };
                 let next = (cur + step).rem_euclid(3) as usize;
                 handle_click(hwnd, st, HitTarget::FitMode(next));
+                notify_uia_focus(hwnd);
                 return true;
             }
             Some(HitTarget::Rotation(_)) => {
@@ -2886,6 +3527,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                 };
                 let next = (cur + step).rem_euclid(4) as usize;
                 handle_click(hwnd, st, HitTarget::Rotation(next));
+                notify_uia_focus(hwnd);
                 return true;
             }
             Some(HitTarget::Slider(idx)) => {
@@ -2907,6 +3549,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                     }
                 }
                 emit_preview(st);
+                notify_uia_focus(hwnd);
                 return true;
             }
             _ => return false,
@@ -2915,6 +3558,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
 
     if st.tab == UiTab::History && !st.history.entries.is_empty() && (vk == VK_UP.0 || vk == VK_DOWN.0) {
         st.keyboard_nav = true;
+        let (_, _, _, _, _, vis_rows) = st.layout.hist_adaptive(st.client_h);
         let len = st.history.entries.len();
         let next_idx = match st.focused {
             Some(HitTarget::HistoryLoad(i)) => {
@@ -2929,9 +3573,10 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
         st.focused = Some(HitTarget::HistoryLoad(next_idx));
         if next_idx < st.history_scroll {
             st.history_scroll = next_idx;
-        } else if next_idx >= st.history_scroll + HIST_PAGE_ROWS {
-            st.history_scroll = next_idx + 1 - HIST_PAGE_ROWS;
+        } else if next_idx >= st.history_scroll + vis_rows {
+            st.history_scroll = next_idx + 1 - vis_rows;
         }
+        notify_uia_focus(hwnd);
         return true;
     }
 
@@ -2952,6 +3597,7 @@ unsafe fn handle_keydown(hwnd: HWND, st: &mut WindowState, vk: u16) -> bool {
                 }
                 other => handle_click(hwnd, st, other),
             }
+            notify_uia_focus(hwnd);
             return true;
         }
     }
@@ -2990,6 +3636,14 @@ unsafe extern "system" fn ramp_edit_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let vk = wparam.0 as u16;
+    if msg == WM_KEYDOWN
+        && wparam.0 == 0x41
+        && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+        && GetKeyState(0x12) >= 0
+    {
+        let _ = SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        return LRESULT(0);
+    }
     if msg == WM_KEYDOWN && (vk == VK_RETURN.0 || vk == VK_ESCAPE.0 || vk == VK_TAB.0) {
         let parent = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _);
         if !parent.0.is_null() {
@@ -2997,7 +3651,7 @@ unsafe extern "system" fn ramp_edit_wnd_proc(
         }
         return LRESULT(0);
     }
-    if msg == WM_CHAR && (wparam.0 == 9 || wparam.0 == 13 || wparam.0 == 27) {
+    if msg == WM_CHAR && (wparam.0 == 1 || wparam.0 == 9 || wparam.0 == 13 || wparam.0 == 27) {
         return LRESULT(0);
     }
     let orig = EDIT_ORIG_PROC.load(Ordering::Relaxed);
@@ -3061,6 +3715,9 @@ mod tests {
                 (tab_hist.top + tab_hist.bottom) / 2,
                 UiTab::Settings,
                 0,
+                0,
+                CLIENT_H,
+                0,
                 0
             ),
             Some(HitTarget::Tab(1))
@@ -3068,15 +3725,42 @@ mod tests {
 
         let (row, chk, del) = l.hist_row_rects(0);
         assert_eq!(
-            l.hit_test((chk.left + chk.right) / 2, (chk.top + chk.bottom) / 2, UiTab::History, 3, 0),
+            l.hit_test(
+                (chk.left + chk.right) / 2,
+                (chk.top + chk.bottom) / 2,
+                UiTab::History,
+                3,
+                0,
+                CLIENT_H,
+                0,
+                0
+            ),
             Some(HitTarget::HistoryCheck(0))
         );
         assert_eq!(
-            l.hit_test((del.left + del.right) / 2, (del.top + del.bottom) / 2, UiTab::History, 3, 0),
+            l.hit_test(
+                (del.left + del.right) / 2,
+                (del.top + del.bottom) / 2,
+                UiTab::History,
+                3,
+                0,
+                CLIENT_H,
+                0,
+                0
+            ),
             Some(HitTarget::HistoryDeleteOne(0))
         );
         assert_eq!(
-            l.hit_test((row.left + row.right) / 2, (row.top + row.bottom) / 2, UiTab::History, 3, 0),
+            l.hit_test(
+                (row.left + row.right) / 2,
+                (row.top + row.bottom) / 2,
+                UiTab::History,
+                3,
+                0,
+                CLIENT_H,
+                0,
+                0
+            ),
             Some(HitTarget::HistoryLoad(0))
         );
     }
@@ -3119,11 +3803,79 @@ mod tests {
         assert_eq!(clipped_y, 40);
 
         let track = l.hist_scroll_track;
-        assert_eq!(scroll_from_y(track, track.top, 20), 0);
-        assert_eq!(scroll_from_y(track, track.bottom, 20), 20 - HIST_PAGE_ROWS);
-        let top_thumb = scrollbar_thumb_rect(track, 0, 20);
-        let bot_thumb = scrollbar_thumb_rect(track, 20 - HIST_PAGE_ROWS, 20);
+        assert_eq!(scroll_from_y(track, track.top, 20, HIST_PAGE_ROWS), 0);
+        assert_eq!(
+            scroll_from_y(track, track.bottom, 20, HIST_PAGE_ROWS),
+            20 - HIST_PAGE_ROWS
+        );
+        let top_thumb = scrollbar_thumb_rect(track, 0, 20, HIST_PAGE_ROWS);
+        let bot_thumb = scrollbar_thumb_rect(track, 20 - HIST_PAGE_ROWS, 20, HIST_PAGE_ROWS);
         assert_eq!(top_thumb.top, track.top);
         assert_eq!(bot_thumb.bottom, track.bottom);
+
+        // Adaptive History and Settings hit-testing on a short 540 DIP viewport.
+        let (_, _, _, back_btn, _, vis_short) = l.hist_adaptive(540);
+        assert!(back_btn.bottom < 540);
+        assert!((4..HIST_PAGE_ROWS).contains(&vis_short));
+
+        let (ct, name, val) = describe_focus_target(
+            &WindowState {
+                tab: UiTab::Settings,
+                draft: AppConfig::default(),
+                active_snapshot: AppConfig::default(),
+                last_preview_sent: AppConfig::default(),
+                history: WallpaperHistory::default(),
+                selected_history: Vec::new(),
+                history_scroll: 0,
+                start_with_windows: false,
+                active_start_with_windows: false,
+                monitor_count: 1,
+                status_text: "Active on Desktop".to_string(),
+                media_error: None,
+                has_error: false,
+                layout: UiLayout::new(96),
+                font_title: HFONT(null_mut()),
+                font_card: HFONT(null_mut()),
+                font_normal: HFONT(null_mut()),
+                font_small: HFONT(null_mut()),
+                font_mono: HFONT(null_mut()),
+                font_bold: HFONT(null_mut()),
+                ramp_edit: HWND(null_mut()),
+                edit_bg_brush: HBRUSH(null_mut()),
+                edit_focused: false,
+                suppress_edit_change: false,
+                custom_mode_pinned: false,
+                hover: None,
+                pressed: None,
+                focused: None,
+                keyboard_nav: false,
+                active_slider: None,
+                scrolling_history: false,
+                scrolling_settings: false,
+                client_h: CLIENT_H,
+                settings_scroll: 0,
+                settings_max_scroll: 0,
+                confirm_clear_until: None,
+            },
+            Some(HitTarget::Slider(0)),
+        );
+        assert_eq!(ct, UIA_SliderControlTypeId.0);
+        assert_eq!(name, "Cell Size");
+        assert!(val.ends_with(" px"));
+
+        let apply_hit_y = l.apply_btn.top + 10 - 100;
+        assert_eq!(
+            l.hit_test(
+                (l.apply_btn.left + l.apply_btn.right) / 2,
+                apply_hit_y,
+                UiTab::Settings,
+                0,
+                0,
+                532,
+                100,
+                100
+            ),
+            Some(HitTarget::Apply)
+        );
     }
 }

@@ -37,13 +37,13 @@ A **lightweight native Rust Windows desktop live wallpaper engine (`Chiselith`)*
 - **Active Skill Registry**: See [`docs/SKILLS.md`](SKILLS.md) for the maintained list of workspace (`.agents/skills/`) and global (`~/.gemini/config/skills/`) skills and when each should be used.
 
 ## 6. Current Project Status
-- **Stage**: `v0.2.1` Tagged & Released (`Chiselith-Setup-v0.2.1.exe` via GitHub Releases; compact keyboard-accessible UI + `2.76 MB` Private Working Set / `8.92 MB` Working Set measured on `v0.2.0`).
+- **Stage**: `v0.2.2` Tagged & Released (`Chiselith-Setup-v0.2.2.exe` via GitHub Releases; adaptive short-screen scroll, lazy Windows UIA, timed History clear, and `38/40` `/impeccable critique` UX polish).
 - **Verified Checks**:
   - `cargo clippy --all-targets -- -D warnings` — 0 warnings.
   - `cargo test` — **17 passed, 0 failed** (+ 1 ignored live-FFmpeg `.mp4` + resume-seek test).
-  - `cargo build --release` — `target\release\chiselith.exe` + GitHub Actions `Release` `v0.2.1` (`Chiselith-Setup-v0.2.1.exe`).
+  - `cargo build --release` — `target\release\chiselith.exe` + GitHub Actions `Release` `v0.2.2` (`Chiselith-Setup-v0.2.2.exe`).
 - **Next Steps**:
-  1. Address remaining `/impeccable critique` (`32/40`) polish items (`F1`–`F7`: swatch dim overlay, `"dark -> bright"` ramp hint, missing-row cursor, `Confirm?` timer expiry, `Ctrl+A` in `ramp_edit`, `<671 DIP` vertical scroll fallback) when ready.
+  1. Download and test `Chiselith-Setup-v0.2.2.exe` on desktop (`175%` scaling scroll, `Ctrl+A` ramp edit, 4s `"Confirm?"` timer, Narrator `Tab` narration).
 
 ## 7. Modification Log
 - **2026-12-10**: Installed `grill-me` and `grilling` skills in `.agents/skills/`; completed `/grill-me` design interview; created `AGENTS.md`, `docs/PROJECT_CONTEXT.md`, and `docs/KNOWLEDGE_GRAPH.md`.
@@ -86,3 +86,5 @@ A **lightweight native Rust Windows desktop live wallpaper engine (`Chiselith`)*
 - **2026-12-12**: Completed Phase 1 local UI fixes from `/impeccable critique`: compacted Settings/History window to `480x632` DIP (`HIST_PAGE_ROWS = 8`) clamped inside `SPI_GETWORKAREA` via `center_in_work_area` (`F4`), fixed active pill & checked-box text contrast (`C_ACCENT_TEXT = #06131D`) and raised `C_DIM` (`#8894A5`) (`F3`), and surfaced live preview & apply media errors inline inside `media_pill` via `SettingsWindow::set_media_error` without overwriting `Unsaved` dirty state (`F1`).
 - **2026-12-12**: Completed Phase 2 local UI fixes (`F2`, `F5`–`F10`): added full `Tab`/`Shift+Tab`/Arrow/`Space`/`Delete` keyboard navigation with `:focus-visible`-style GDI focus rings (`F2`), auto-switched `ColorMode::Monochrome` when picking `Glyph Color` (`F5`), added 4s two-click `"Confirm?"` safety on History `Clear` plus guarded `(missing)` rows from breaking active wallpapers (`F6`), dimmed `Video FPS` on static images & highlighted `2 px (fine)` cells (`F7`), added draggable History scrollbar (`F8`), replaced text badge with GDI Chiselith mountain-sun mark (`F9`), and updated copy (`Reset Style`, `Quit Engine`, `"Enter: Apply • Esc / X: Hide to tray"`) (`F10`).
 - **2026-12-12**: Bumped package version to `0.2.1` in `Cargo.toml` / `Cargo.lock` and tagged `v0.2.1` on `main` for GitHub Release automation.
+- **2026-12-12**: Implemented full 3-phase `/impeccable critique` (`32/40` -> `F1`–`F7`) polish locally: added lazy `WM_GETOBJECT` / `IRawElementProviderSimple` Windows UIA screen-reader provider + focus notifications (`F1`), adaptive short-screen Settings scroll & History card resizing below `~671 DIP` (`F2`), muted `Glyph (Mono)` swatch slash & bounded `"Background"` rect (`F3`), `"dark → bright"` ramp cue & missing-row arrow cursor (`F4`), 4s `SetTimer`/`KillTimer` `"Confirm?"` expiry (`F5`), `Ctrl+A` `EM_SETSEL` in `ramp_edit_wnd_proc` (`F6`), and `"or choose JPG/PNG"` FFmpeg missing tip in `src/media.rs` (`F7`).
+- **2026-12-12**: Bumped package version to `0.2.2` in `Cargo.toml` / `Cargo.lock` and tagged `v0.2.2` on `main` for GitHub Release automation (`38/40` `/impeccable critique`).

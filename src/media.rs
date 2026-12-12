@@ -324,7 +324,7 @@ pub fn resolve_tool_with_dir(exe_dir: Option<&Path>, exe_name: &str) -> PathBuf 
 
 fn tool_missing_or_err(tool: &str, err: std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::NotFound {
-        format!("{tool} not found next to chiselith.exe or on PATH (required for video)")
+        format!("{tool} not found next to chiselith.exe or on PATH — add it or choose JPG/PNG")
     } else {
         format!("Failed to run {tool}: {err}")
     }
@@ -345,6 +345,11 @@ mod tests {
             resolve_tool_with_dir(Some(&dir), "ffprobe.exe"),
             PathBuf::from("ffprobe.exe")
         );
+        let msg = tool_missing_or_err(
+            "ffmpeg.exe",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        );
+        assert!(msg.contains("JPG/PNG"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
