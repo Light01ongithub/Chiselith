@@ -15,11 +15,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgb: Vec<u8>,
+}
+
+struct FrameMailbox {
+    latest: Option<FrameBuffer>,
+    spare: Vec<u8>,
 }
 
 pub struct MediaPlayer {
-    latest_frame: Arc<Mutex<Option<FrameBuffer>>>,
+    mailbox: Arc<Mutex<FrameMailbox>>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -31,7 +36,10 @@ pub struct MediaPlayer {
 impl MediaPlayer {
     pub fn empty() -> Self {
         Self {
-            latest_frame: Arc::new(Mutex::new(None)),
+            mailbox: Arc::new(Mutex::new(FrameMailbox {
+                latest: None,
+                spare: Vec::new(),
+            })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
             child: Arc::new(Mutex::new(None)),
@@ -55,9 +63,12 @@ impl MediaPlayer {
         if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
             match load_static_image(path) {
                 Ok(frame) => {
-                    let slot = Arc::new(Mutex::new(Some(frame)));
+                    let mailbox = Arc::new(Mutex::new(FrameMailbox {
+                        latest: Some(frame),
+                        spare: Vec::new(),
+                    }));
                     return Self {
-                        latest_frame: slot,
+                        mailbox,
                         stop_flag: Arc::new(AtomicBool::new(false)),
                         worker: None,
                         child: Arc::new(Mutex::new(None)),
@@ -85,7 +96,15 @@ impl MediaPlayer {
     }
 
     pub fn take_latest_frame(&self) -> Option<FrameBuffer> {
-        self.latest_frame.lock().ok()?.take()
+        self.mailbox.lock().ok()?.latest.take()
+    }
+
+    pub fn recycle_frame(&self, frame: FrameBuffer) {
+        if let Ok(mut guard) = self.mailbox.lock() {
+            if guard.spare.is_empty() {
+                guard.spare = frame.rgb;
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -110,12 +129,12 @@ impl Drop for MediaPlayer {
 
 fn load_static_image(path: &Path) -> Result<FrameBuffer, String> {
     let img = image::open(path).map_err(|e| format!("Image load failed: {e}"))?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let rgb = img.to_rgb8();
+    let (width, height) = rgb.dimensions();
     Ok(FrameBuffer {
         width: width.max(1),
         height: height.max(1),
-        rgba: rgba.into_raw(),
+        rgb: rgb.into_raw(),
     })
 }
 
@@ -125,8 +144,8 @@ fn spawn_ffmpeg_child(
     seek_secs: Option<f64>,
 ) -> Result<(Child, std::process::ChildStdout), String> {
     let mut cmd = Command::new(resolve_tool("ffmpeg.exe"));
-    // -re paces decode to real-time 1x speed so the pipe thread doesn't spin at 100% CPU.
-    cmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+    // -threads 1 avoids multi-core H.264 frame pool bloat (~30 MB saved); -re paces 1x real time.
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-re"]);
     if let Some(seek) = seek_secs {
         cmd.args(["-ss", &format!("{seek:.2}")]);
     } else {
@@ -134,7 +153,7 @@ fn spawn_ffmpeg_child(
     }
     cmd.arg("-i")
         .arg(path)
-        .args(["-an", "-vf", vf, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        .args(["-an", "-vf", vf, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -153,10 +172,11 @@ fn spawn_ffmpeg_child(
 }
 
 fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<MediaPlayer, String> {
-    let (src_w, src_h, duration_secs) = probe_video_info(path)?;
-    // 640px wide keeps ffmpeg pipe frames ~1 MB while still oversampling ASCII cells.
+    let (src_w, src_h, src_fps, duration_secs) = probe_video_details(path)?;
+    // Cap longest edge to 640px so both landscape (640x360) and portrait (360x640) stay compact.
     let (out_w, out_h) = compute_scaled_dimensions(src_w, src_h, 640);
-    let vf = format!("fps={},scale={}:{}", fps_cap.clamp(5, 60), out_w, out_h);
+    let out_fps = effective_video_fps(fps_cap, src_fps);
+    let vf = format!("fps={out_fps},scale={out_w}:{out_h}");
 
     let initial_seek = if seek_secs > 0.05 {
         let wrapped = duration_secs
@@ -171,14 +191,17 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
     let (child, mut stdout) = spawn_ffmpeg_child(path, &vf, initial_seek)?;
     let child_slot = Arc::new(Mutex::new(Some(child)));
     let child_for_thread = Arc::clone(&child_slot);
-    let latest_frame = Arc::new(Mutex::new(None));
-    let frame_slot = Arc::clone(&latest_frame);
+    let mailbox = Arc::new(Mutex::new(FrameMailbox {
+        latest: None,
+        spare: Vec::new(),
+    }));
+    let mailbox_for_thread = Arc::clone(&mailbox);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop_flag);
     let path_owned = path.to_path_buf();
     let had_initial_seek = initial_seek.is_some();
 
-    let byte_len = (out_w as usize) * (out_h as usize) * 4;
+    let byte_len = (out_w as usize) * (out_h as usize) * 3;
     let worker = thread::spawn(move || {
         let mut buf = vec![0u8; byte_len];
         let mut can_restart_loop = had_initial_seek;
@@ -187,12 +210,19 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
                 }
-                if let Ok(mut guard) = frame_slot.lock() {
-                    *guard = Some(FrameBuffer {
+                if let Ok(mut guard) = mailbox_for_thread.lock() {
+                    let prev = guard.latest.replace(FrameBuffer {
                         width: out_w,
                         height: out_h,
-                        rgba: buf.clone(),
+                        rgb: buf,
                     });
+                    buf = if let Some(old) = prev {
+                        old.rgb
+                    } else if guard.spare.len() == byte_len {
+                        std::mem::take(&mut guard.spare)
+                    } else {
+                        vec![0u8; byte_len]
+                    };
                 }
             }
             if let Ok(mut guard) = child_for_thread.lock() {
@@ -219,7 +249,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
     });
 
     Ok(MediaPlayer {
-        latest_frame,
+        mailbox,
         stop_flag,
         worker: Some(worker),
         child: child_slot,
@@ -229,7 +259,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
     })
 }
 
-fn probe_video_info(path: &Path) -> Result<(u32, u32, Option<f64>), String> {
+fn probe_video_details(path: &Path) -> Result<(u32, u32, Option<f64>, Option<f64>), String> {
     let mut cmd = Command::new(resolve_tool("ffprobe.exe"));
     cmd.args([
         "-v",
@@ -237,7 +267,7 @@ fn probe_video_info(path: &Path) -> Result<(u32, u32, Option<f64>), String> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height:format=duration",
+        "stream=width,height,avg_frame_rate:format=duration",
         "-of",
         "csv=p=0:s=x",
     ])
@@ -257,20 +287,53 @@ fn probe_video_info(path: &Path) -> Result<(u32, u32, Option<f64>), String> {
         return Err(format!("ffprobe error: {}", err.trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_ffprobe_info(&text)
+    parse_ffprobe_full(&text)
 }
 
-pub fn parse_ffprobe_info(text: &str) -> Result<(u32, u32, Option<f64>), String> {
-    let mut dims = None;
+pub fn effective_video_fps(fps_cap: u32, src_fps: Option<f64>) -> u32 {
+    let cap = fps_cap.clamp(5, 60);
+    match src_fps {
+        Some(sf) if sf.is_finite() && sf > 0.5 => cap.min(sf.round().clamp(5.0, 60.0) as u32),
+        _ => cap,
+    }
+}
+
+fn parse_ffprobe_fps(token: &str) -> Option<f64> {
+    if let Some((num_s, den_s)) = token.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        (den > 0.0 && num > 0.0).then_some(num / den)
+    } else {
+        token
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0)
+    }
+}
+
+fn parse_ffprobe_full(text: &str) -> Result<(u32, u32, Option<f64>, Option<f64>), String> {
+    let mut stream_info = None;
     let mut duration = None;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if dims.is_none() && line.contains('x') {
-            dims = Some(parse_ffprobe_dimensions(line)?);
+        if stream_info.is_none() && line.contains('x') {
+            let mut parts = line.split('x');
+            let w_s = parts.next().unwrap_or("");
+            let h_s = parts.next().unwrap_or("");
+            let (w, h) = parse_ffprobe_dimensions(&format!("{w_s}x{h_s}"))?;
+            let fps = parts.next().and_then(parse_ffprobe_fps);
+            stream_info = Some((w, h, fps));
         } else if duration.is_none() {
             duration = line.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
         }
     }
-    let (w, h) = dims.ok_or_else(|| "ffprobe returned no video dimensions".to_string())?;
+    let (w, h, fps) = stream_info.ok_or_else(|| "ffprobe returned no video dimensions".to_string())?;
+    Ok((w, h, fps, duration))
+}
+
+#[cfg(test)]
+pub fn parse_ffprobe_info(text: &str) -> Result<(u32, u32, Option<f64>), String> {
+    let (w, h, _, duration) = parse_ffprobe_full(text)?;
     Ok((w, h, duration))
 }
 
@@ -297,12 +360,19 @@ pub fn parse_ffprobe_dimensions(text: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
-    if src_w <= max_w {
+pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
+    if src_w.max(src_h) <= max_edge {
         return ((src_w.max(2)) & !1, (src_h.max(2)) & !1);
     }
-    let scaled_h = ((src_h as u64 * max_w as u64) / src_w as u64).max(2) as u32;
-    (max_w & !1, (scaled_h + (scaled_h & 1)).max(2))
+    if src_w >= src_h {
+        let out_w = (max_edge.max(2)) & !1;
+        let scaled_h = ((src_h as u64 * out_w as u64) / src_w as u64).max(2) as u32;
+        (out_w, (scaled_h + (scaled_h & 1)).max(2))
+    } else {
+        let out_h = (max_edge.max(2)) & !1;
+        let scaled_w = ((src_w as u64 * out_h as u64) / src_h as u64).max(2) as u32;
+        ((scaled_w + (scaled_w & 1)).max(2), out_h)
+    }
 }
 
 fn resolve_tool(exe_name: &str) -> PathBuf {
@@ -371,7 +441,15 @@ mod tests {
     #[test]
     fn scales_4k_down_keeping_even_dims() {
         assert_eq!(compute_scaled_dimensions(3840, 2160, 1280), (1280, 720));
+        assert_eq!(compute_scaled_dimensions(720, 1280, 640), (360, 640));
         assert_eq!(compute_scaled_dimensions(801, 601, 1280), (800, 600));
+        assert_eq!(effective_video_fps(60, Some(29.97)), 30);
+        assert_eq!(effective_video_fps(24, Some(60.0)), 24);
+        let full = parse_ffprobe_full("720x1280x30/1\r\n15.5\r\n").unwrap();
+        assert_eq!(full.0, 720);
+        assert_eq!(full.1, 1280);
+        assert_eq!(full.2, Some(30.0));
+        assert_eq!(full.3, Some(15.5));
     }
 
     #[test]
@@ -411,9 +489,9 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        let frame = got.expect("timed out waiting for ffmpeg RGBA frame");
+        let frame = got.expect("timed out waiting for ffmpeg RGB frame");
         assert_eq!((frame.width, frame.height), (640, 360));
-        assert_eq!(frame.rgba.len(), 640 * 360 * 4);
+        assert_eq!(frame.rgb.len(), 640 * 360 * 3);
         assert!(player.duration_secs.is_some());
         player.stop();
 
@@ -452,7 +530,7 @@ mod tests {
         }
         let rf = rframe.expect("timed out waiting for resumed frame");
         // Resumed at 2.1s -> should be red (R > B), not blue!
-        assert!(rf.rgba[0] > 180 && rf.rgba[2] < 80, "expected red resumed frame, got RGB=({},{},{})", rf.rgba[0], rf.rgba[1], rf.rgba[2]);
+        assert!(rf.rgb[0] > 180 && rf.rgb[2] < 80, "expected red resumed frame, got RGB=({},{},{})", rf.rgb[0], rf.rgb[1], rf.rgb[2]);
         resumed.stop();
 
         let _ = std::fs::remove_file(&mp4);

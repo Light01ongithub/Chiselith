@@ -238,10 +238,10 @@ pub fn render_ascii_buffer(
                 Rotation::Deg180 => (frame.width - 1 - ex, frame.height - 1 - ey),
                 Rotation::Deg270 => (frame.width - 1 - ey, ex),
             };
-            let pi = ((sy * frame.width + sx) as usize) * 4;
-            let r_f = frame.rgba[pi] as f32 * inv_255;
-            let g_f = frame.rgba[pi + 1] as f32 * inv_255;
-            let b_f = frame.rgba[pi + 2] as f32 * inv_255;
+            let pi = ((sy * frame.width + sx) as usize) * 3;
+            let r_f = frame.rgb[pi] as f32 * inv_255;
+            let g_f = frame.rgb[pi + 1] as f32 * inv_255;
+            let b_f = frame.rgb[pi + 2] as f32 * inv_255;
 
             let luma = 0.2126 * r_f + 0.7152 * g_f + 0.0722 * b_f;
             let adj = ((luma - 0.5) * cfg.contrast + 0.5 + cfg.brightness).clamp(0.0, 1.0);
@@ -299,7 +299,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 2,
             height: 1,
-            rgba: vec![255, 255, 255, 255, 255, 255, 255, 255],
+            rgb: vec![255, 255, 255, 255, 255, 255],
         };
         let cfg = AppConfig {
             color_mode: ColorMode::Monochrome,
@@ -325,7 +325,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 1,
             height: 2,
-            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            rgb: vec![0, 0, 0, 255, 255, 255],
         };
         let cfg = AppConfig {
             color_mode: ColorMode::TrueColor,
@@ -359,7 +359,7 @@ mod tests {
         let frame = FrameBuffer {
             width: 320,
             height: 180,
-            rgba: vec![200; 320 * 180 * 4],
+            rgb: vec![200; 320 * 180 * 3],
         };
         let cfg = AppConfig {
             cell_size: 2.0,
