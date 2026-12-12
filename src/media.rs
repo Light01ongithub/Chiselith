@@ -110,6 +110,16 @@ impl MediaPlayer {
         }
     }
 
+    pub fn trim_child_working_set(&self) {
+        #[cfg(windows)]
+        if let Ok(guard) = self.child.lock() {
+            if let Some(child) = guard.as_ref() {
+                use std::os::windows::io::AsRawHandle;
+                crate::win32::trim_process_working_set(child.as_raw_handle() as isize);
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.child.lock() {
@@ -147,7 +157,7 @@ fn spawn_ffmpeg_child(
     seek_secs: Option<f64>,
 ) -> Result<(Child, std::process::ChildStdout), String> {
     let mut cmd = Command::new(resolve_tool("ffmpeg.exe"));
-    // Limit decoder+filter threads for low RAM, -re paces 1x real time, rgba uses fast SSE2 SIMD.
+    // Cap decoder/filter/output threads for minimal heap + stacks; -re paces 1x real time.
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -155,6 +165,8 @@ fn spawn_ffmpeg_child(
         "-threads",
         "1",
         "-filter_threads",
+        "1",
+        "-filter_complex_threads",
         "1",
         "-re",
     ]);
@@ -165,7 +177,18 @@ fn spawn_ffmpeg_child(
     }
     cmd.arg("-i")
         .arg(path)
-        .args(["-an", "-vf", vf, "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+        .args([
+            "-an",
+            "-threads",
+            "1",
+            "-vf",
+            vf,
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

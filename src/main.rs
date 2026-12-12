@@ -35,6 +35,7 @@ struct EngineState {
     pending_host_rebuild: bool,
     pending_tray_refresh: bool,
     last_guard_check: Instant,
+    last_monitor_check: Instant,
     video_trimmed: bool,
     next_frame_at: Instant,
 }
@@ -106,6 +107,7 @@ impl EngineState {
             pending_host_rebuild: false,
             pending_tray_refresh: false,
             last_guard_check: now,
+            last_monitor_check: now,
             video_trimmed: false,
             next_frame_at: now,
         })
@@ -346,7 +348,7 @@ fn main() {
         if !s.auto_paused && s.player.is_video {
             (1000 / s.player.effective_fps.clamp(5, 60)).clamp(16, 100)
         } else {
-            200
+            400
         }
     };
     let mut active_timer_ms = desired_timer_ms(&state);
@@ -477,6 +479,7 @@ fn main() {
                         state.apply_media_and_render(false);
                     } else {
                         win32::trim_working_set();
+                        state.player.trim_child_working_set();
                     }
                 }
                 UiEvent::Quit => {
@@ -501,15 +504,18 @@ fn main() {
         }
 
         let now = Instant::now();
-        if now.duration_since(state.last_guard_check) >= Duration::from_millis(300) {
+        if now.duration_since(state.last_guard_check) >= Duration::from_millis(400) {
             state.last_guard_check = now;
             if !state.hosts.is_parent_alive() {
                 state.pending_host_rebuild = true;
                 state.pending_tray_refresh = true;
             } else if !state.pending_host_rebuild
-                && !state.hosts.monitors_match(&win32::enumerate_monitors())
+                && now.duration_since(state.last_monitor_check) >= Duration::from_millis(2000)
             {
-                state.pending_host_rebuild = true;
+                state.last_monitor_check = now;
+                if !state.hosts.monitors_match(&win32::enumerate_monitors()) {
+                    state.pending_host_rebuild = true;
+                }
             }
             if state.pending_host_rebuild || state.pending_tray_refresh {
                 state.try_recover_hosts();
@@ -542,6 +548,7 @@ fn main() {
         {
             state.video_trimmed = true;
             win32::trim_working_set();
+            state.player.trim_child_working_set();
         }
 
         if !state.auto_paused && state.player.is_video && now >= state.next_frame_at {

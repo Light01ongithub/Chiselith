@@ -541,9 +541,17 @@ pub fn create_monitor_hosts() -> Result<(DcompHostSet, String), String> {
     ))
 }
 
+pub fn trim_process_working_set(raw_handle: isize) {
+    if raw_handle != 0 {
+        unsafe {
+            let _ = EmptyWorkingSet(HANDLE(raw_handle as *mut std::ffi::c_void));
+        }
+    }
+}
+
 pub fn trim_working_set() {
     unsafe {
-        let _ = EmptyWorkingSet(GetCurrentProcess());
+        trim_process_working_set(GetCurrentProcess().0 as isize);
     }
 }
 
