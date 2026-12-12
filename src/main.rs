@@ -66,7 +66,7 @@ impl EngineState {
             let placeholder = default_placeholder_frame();
             renderer.render_to_hosts(&placeholder, &config, &mut hosts, !start_minimized);
         }
-        let preview_frame = if !start_minimized && !player.is_video {
+        let preview_frame = if (!start_minimized && !player.is_video) || player.is_optimizing {
             frame_opt
         } else {
             None
@@ -74,7 +74,8 @@ impl EngineState {
         if !player.is_video {
             player.stop();
         }
-        let video_started_at = (player.is_video && player.error.is_none()).then(Instant::now);
+        let video_started_at =
+            (player.is_video && !player.is_optimizing && player.error.is_none()).then(Instant::now);
 
         let settings = if start_minimized {
             None
@@ -157,6 +158,10 @@ impl EngineState {
     }
 
     fn apply_media_and_render(&mut self, update_status: bool) {
+        self.apply_media_with_policy(update_status, true);
+    }
+
+    fn apply_media_with_policy(&mut self, update_status: bool, allow_proxy: bool) {
         let keep_preview = self.settings.is_some();
         let prev_is_video = self.player.is_video;
         if prev_is_video {
@@ -168,14 +173,19 @@ impl EngineState {
         self.player = match &self.active_config.media_path {
             Some(path) if !self.auto_paused || !is_video_path(path) => {
                 if is_video_path(path) {
-                    MediaPlayer::open_at(path, self.active_config.fps_cap, self.video_elapsed_secs)
+                    MediaPlayer::open_at_with_policy(
+                        path,
+                        self.active_config.fps_cap,
+                        self.video_elapsed_secs,
+                        allow_proxy,
+                    )
                 } else {
                     MediaPlayer::open(path, self.active_config.fps_cap)
                 }
             }
             _ => MediaPlayer::empty(),
         };
-        if self.player.is_video && self.player.error.is_none() {
+        if self.player.is_video && !self.player.is_optimizing && self.player.error.is_none() {
             self.video_started_at = Some(Instant::now());
             self.video_trimmed = false;
         } else {
@@ -190,7 +200,7 @@ impl EngineState {
                 &mut self.hosts,
                 self.player.is_video || keep_preview,
             );
-            if keep_preview {
+            if keep_preview || self.player.is_optimizing {
                 self.preview_frame = frame_opt;
             }
         } else if self.active_config.media_path.is_none() {
@@ -209,7 +219,9 @@ impl EngineState {
 
         if let Some(s) = &self.settings {
             s.set_media_error(self.player.error.as_deref());
-            if update_status {
+            if self.player.is_optimizing {
+                s.set_status("Optimizing...");
+            } else if update_status {
                 let msg = if self.player.error.is_some() {
                     "Media error"
                 } else if self.active_config.media_path.is_some() {
@@ -249,7 +261,7 @@ impl EngineState {
             );
         }
 
-        if self.player.is_video && !same_fps && !self.auto_paused {
+        if self.player.is_video && !same_fps && !self.auto_paused && !self.player.is_optimizing {
             self.record_video_progress_and_stop();
             self.apply_media_and_render(false);
         }
@@ -345,8 +357,10 @@ fn main() {
     };
 
     let desired_timer_ms = |s: &EngineState| -> u32 {
-        if !s.auto_paused && s.player.is_video {
+        if !s.auto_paused && s.player.is_video && !s.player.is_optimizing {
             (1000 / s.player.effective_fps.clamp(5, 60)).clamp(16, 100)
+        } else if s.player.is_optimizing {
+            200
         } else {
             400
         }
@@ -390,6 +404,9 @@ fn main() {
                     state.player.error.as_deref(),
                     &state.history,
                 ) {
+                    if state.player.is_optimizing {
+                        s.set_status("Optimizing...");
+                    }
                     state.settings = Some(s);
                     if let Some(p) = &state.saved_config.media_path {
                         if !is_video_path(p) && state.preview_frame.is_none() {
@@ -421,13 +438,21 @@ fn main() {
                         state.preview_frame = None;
                     }
                     let same_live = state.active_config == state.saved_config
-                        && (!state.player.is_video || state.video_started_at.is_some());
+                        && (!state.player.is_video
+                            || state.video_started_at.is_some()
+                            || state.player.is_optimizing);
                     state.active_config = state.saved_config.clone();
-                    if same_live && (state.preview_frame.is_some() || state.player.is_video) {
+                    if same_live
+                        && (state.preview_frame.is_some()
+                            || state.player.is_video
+                            || state.player.is_optimizing)
+                    {
                         if let Some(s) = &state.settings {
                             s.set_media_error(state.player.error.as_deref());
                             let msg = if state.player.error.is_some() {
                                 "Media error"
+                            } else if state.player.is_optimizing {
+                                "Optimizing..."
                             } else if state.active_config.media_path.is_some() {
                                 "Applied to desktop"
                             } else {
@@ -452,7 +477,14 @@ fn main() {
                     }
                 }
                 UiEvent::DeleteHistory(indices) => {
+                    let removed: Vec<_> = indices
+                        .iter()
+                        .filter_map(|&i| state.history.entries.get(i).filter(|e| e.is_video).map(|e| e.path.clone()))
+                        .collect();
                     state.history.delete_indices(&indices);
+                    for path in removed {
+                        media::remove_cache_for_path(&path);
+                    }
                     let _ = state.history.save_default();
                     if let Some(s) = &state.settings {
                         s.set_history(&state.history);
@@ -460,6 +492,7 @@ fn main() {
                 }
                 UiEvent::ClearHistory => {
                     state.history.clear();
+                    media::clear_all_cache();
                     let _ = state.history.save_default();
                     if let Some(s) = &state.settings {
                         s.set_history(&state.history);
@@ -538,7 +571,21 @@ fn main() {
             }
         }
 
+        if let Some(proxy_res) = state.player.poll_proxy_ready() {
+            match proxy_res {
+                Ok(()) => {
+                    log_runtime("video proxy cache ready; switching to optimized playback");
+                    state.apply_media_and_render(state.settings.is_some());
+                }
+                Err(err) => {
+                    log_runtime(&format!("proxy optimization skipped ({err}); falling back to direct stream"));
+                    state.apply_media_with_policy(state.settings.is_some(), false);
+                }
+            }
+        }
+
         if state.player.is_video
+            && !state.player.is_optimizing
             && !state.auto_paused
             && state.settings.is_none()
             && !state.video_trimmed
@@ -551,7 +598,11 @@ fn main() {
             state.player.trim_child_working_set();
         }
 
-        if !state.auto_paused && state.player.is_video && now >= state.next_frame_at {
+        if !state.auto_paused
+            && state.player.is_video
+            && !state.player.is_optimizing
+            && now >= state.next_frame_at
+        {
             if let Some(frame) = state.player.take_latest_frame() {
                 let keep_preview = state.settings.is_some();
                 state

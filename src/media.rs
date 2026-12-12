@@ -1,9 +1,11 @@
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::UNIX_EPOCH;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -23,12 +25,26 @@ struct FrameMailbox {
     spare: Vec<u8>,
 }
 
+const MAX_CACHE_DURATION_SECS: f64 = 300.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoDetails {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+    pub duration_secs: Option<f64>,
+    pub codec: String,
+}
+
 pub struct MediaPlayer {
     mailbox: Arc<Mutex<FrameMailbox>>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     child: Arc<Mutex<Option<Child>>>,
+    proxy_result: Arc<Mutex<Option<Result<(), String>>>>,
+    proxy_tmp: Option<PathBuf>,
     pub is_video: bool,
+    pub is_optimizing: bool,
     pub effective_fps: u32,
     pub duration_secs: Option<f64>,
     pub error: Option<String>,
@@ -44,7 +60,10 @@ impl MediaPlayer {
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
             child: Arc::new(Mutex::new(None)),
+            proxy_result: Arc::new(Mutex::new(None)),
+            proxy_tmp: None,
             is_video: false,
+            is_optimizing: false,
             effective_fps: 30,
             duration_secs: None,
             error: None,
@@ -56,6 +75,15 @@ impl MediaPlayer {
     }
 
     pub fn open_at(path: &Path, fps_cap: u32, seek_secs: f64) -> Self {
+        Self::open_at_with_policy(path, fps_cap, seek_secs, true)
+    }
+
+    pub fn open_at_with_policy(
+        path: &Path,
+        fps_cap: u32,
+        seek_secs: f64,
+        allow_proxy: bool,
+    ) -> Self {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -65,20 +93,12 @@ impl MediaPlayer {
         if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
             match load_static_image(path) {
                 Ok(frame) => {
-                    let mailbox = Arc::new(Mutex::new(FrameMailbox {
+                    let mut player = Self::empty();
+                    player.mailbox = Arc::new(Mutex::new(FrameMailbox {
                         latest: Some(frame),
                         spare: Vec::new(),
                     }));
-                    return Self {
-                        mailbox,
-                        stop_flag: Arc::new(AtomicBool::new(false)),
-                        worker: None,
-                        child: Arc::new(Mutex::new(None)),
-                        is_video: false,
-                        effective_fps: 30,
-                        duration_secs: None,
-                        error: None,
-                    };
+                    return player;
                 }
                 Err(err) => {
                     let mut player = Self::empty();
@@ -88,7 +108,7 @@ impl MediaPlayer {
             }
         }
 
-        match spawn_video_stream(path, fps_cap, seek_secs) {
+        match spawn_video_stream(path, fps_cap, seek_secs, allow_proxy) {
             Ok(player) => player,
             Err(err) => {
                 let mut player = Self::empty();
@@ -100,6 +120,19 @@ impl MediaPlayer {
 
     pub fn take_latest_frame(&self) -> Option<FrameBuffer> {
         self.mailbox.lock().ok()?.latest.take()
+    }
+
+    pub fn poll_proxy_ready(&mut self) -> Option<Result<(), String>> {
+        if !self.is_optimizing {
+            return None;
+        }
+        let res = self.proxy_result.lock().ok()?.take()?;
+        self.is_optimizing = false;
+        self.proxy_tmp = None;
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        Some(res)
     }
 
     pub fn recycle_frame(&self, frame: FrameBuffer) {
@@ -122,6 +155,7 @@ impl MediaPlayer {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.is_optimizing = false;
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -130,6 +164,9 @@ impl MediaPlayer {
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        if let Some(tmp) = self.proxy_tmp.take() {
+            let _ = fs::remove_file(tmp);
         }
     }
 }
@@ -151,12 +188,19 @@ fn load_static_image(path: &Path) -> Result<FrameBuffer, String> {
     })
 }
 
+fn base_ffmpeg_command() -> Command {
+    let mut cmd = Command::new(resolve_tool("ffmpeg.exe"));
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 fn spawn_ffmpeg_child(
     path: &Path,
     vf: &str,
     seek_secs: Option<f64>,
 ) -> Result<(Child, std::process::ChildStdout), String> {
-    let mut cmd = Command::new(resolve_tool("ffmpeg.exe"));
+    let mut cmd = base_ffmpeg_command();
     // Cap decoder/filter/output threads for minimal heap + stacks; -re paces 1x real time.
     cmd.args([
         "-hide_banner",
@@ -193,9 +237,6 @@ fn spawn_ffmpeg_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
     let mut child = cmd
         .spawn()
         .map_err(|e| tool_missing_or_err("ffmpeg.exe", e))?;
@@ -206,15 +247,256 @@ fn spawn_ffmpeg_child(
     Ok((child, stdout))
 }
 
-fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<MediaPlayer, String> {
-    let (src_w, src_h, src_fps, duration_secs) = probe_video_details(path)?;
-    // Cap longest edge to 640px with fast_bilinear scaling for ~60% lower FFmpeg CPU & RAM.
-    let (out_w, out_h) = compute_scaled_dimensions(src_w, src_h, 640);
-    let out_fps = effective_video_fps(fps_cap, src_fps);
-    let vf = format!("fps={out_fps},scale={out_w}:{out_h}:flags=fast_bilinear");
+fn grab_first_frame(path: &Path, out_w: u32, out_h: u32) -> Option<FrameBuffer> {
+    let mut cmd = base_ffmpeg_command();
+    let vf = format!("scale={out_w}:{out_h}:flags=fast_bilinear");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-i"])
+        .arg(path)
+        .args([
+            "-an",
+            "-frames:v",
+            "1",
+            "-vf",
+            &vf,
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    let need = (out_w as usize) * (out_h as usize) * 4;
+    if out.stdout.len() >= need {
+        Some(FrameBuffer {
+            width: out_w,
+            height: out_h,
+            rgba: out.stdout[..need].to_vec(),
+        })
+    } else {
+        None
+    }
+}
+
+pub fn cache_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("chiselith").join("cache"))
+}
+
+fn path_hash_hex(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0xaf63_bd4c_8601_b7df;
+    for &b in lower.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= b as u64;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+pub fn proxy_target_in(dir: &Path, source_path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(source_path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prefix = path_hash_hex(source_path);
+    Some(dir.join(format!("{prefix}_{}_{mtime}.mp4", meta.len())))
+}
+
+pub fn remove_cache_in(dir: &Path, source_path: &Path) {
+    let prefix = format!("{}_", path_hash_hex(source_path));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+pub fn remove_cache_for_path(source_path: &Path) {
+    if let Some(dir) = cache_dir() {
+        remove_cache_in(&dir, source_path);
+    }
+}
+
+pub fn clear_all_cache() {
+    if let Some(dir) = cache_dir() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+pub fn should_cache_video(details: &VideoDetails, source_path: &Path, cache_root: Option<&Path>) -> bool {
+    if cache_root.is_some_and(|d| source_path.starts_with(d)) {
+        return false;
+    }
+    if details
+        .duration_secs
+        .is_some_and(|d| d > MAX_CACHE_DURATION_SECS)
+    {
+        return false;
+    }
+    details.width.max(details.height) > 640 || !details.codec.eq_ignore_ascii_case("h264")
+}
+
+fn spawn_proxy_builder(
+    source_path: &Path,
+    details: &VideoDetails,
+    out_w: u32,
+    out_h: u32,
+    fps_cap: u32,
+    target_mp4: PathBuf,
+) -> Result<MediaPlayer, String> {
+    if let Some(parent) = target_mp4.parent() {
+        let _ = fs::create_dir_all(parent);
+        remove_cache_in(parent, source_path);
+    }
+    let tmp_mp4 = target_mp4.with_extension("mp4.tmp");
+    let _ = fs::remove_file(&tmp_mp4);
+
+    let first_frame = grab_first_frame(source_path, out_w, out_h);
+    let vf = if details.fps.is_some_and(|f| f > 60.5) {
+        format!("fps=60,scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p")
+    } else {
+        format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p")
+    };
+
+    let mut cmd = base_ffmpeg_command();
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source_path)
+        .args([
+            "-an",
+            "-vf",
+            &vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&tmp_mp4)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| tool_missing_or_err("ffmpeg.exe", e))?;
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_for_thread = Arc::clone(&child_slot);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let proxy_result = Arc::new(Mutex::new(None));
+    let result_for_thread = Arc::clone(&proxy_result);
+    let tmp_for_thread = tmp_mp4.clone();
+    let target_for_thread = target_mp4;
+
+    let worker = thread::spawn(move || {
+        let outcome = loop {
+            if stop_for_thread.load(Ordering::Relaxed) {
+                break Err("Proxy optimization cancelled".to_string());
+            }
+            let status = child_for_thread
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().ok().flatten()));
+            if let Some(st) = status {
+                if let Ok(mut g) = child_for_thread.lock() {
+                    *g = None;
+                }
+                if st.success() {
+                    if let Err(e) = fs::rename(&tmp_for_thread, &target_for_thread) {
+                        let _ = fs::remove_file(&tmp_for_thread);
+                        break Err(format!("Proxy cache rename failed: {e}"));
+                    }
+                    break Ok(());
+                } else {
+                    let _ = fs::remove_file(&tmp_for_thread);
+                    break Err(format!("ffmpeg proxy encode exited with {st}"));
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(80));
+        };
+        if let Ok(mut g) = result_for_thread.lock() {
+            *g = Some(outcome);
+        }
+    });
+
+    Ok(MediaPlayer {
+        mailbox: Arc::new(Mutex::new(FrameMailbox {
+            latest: first_frame,
+            spare: Vec::new(),
+        })),
+        stop_flag,
+        worker: Some(worker),
+        child: child_slot,
+        proxy_result,
+        proxy_tmp: Some(tmp_mp4),
+        is_video: true,
+        is_optimizing: true,
+        effective_fps: effective_video_fps(fps_cap, details.fps),
+        duration_secs: details.duration_secs,
+        error: None,
+    })
+}
+
+fn spawn_video_stream(
+    path: &Path,
+    fps_cap: u32,
+    seek_secs: f64,
+    allow_proxy: bool,
+) -> Result<MediaPlayer, String> {
+    let cache_root = cache_dir();
+    let cached_hit = if allow_proxy {
+        cache_root
+            .as_deref()
+            .and_then(|dir| proxy_target_in(dir, path))
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    let play_path = cached_hit.as_deref().unwrap_or(path);
+    let details = probe_video_details(play_path)?;
+    let (out_w, out_h) = compute_scaled_dimensions(details.width, details.height, 640);
+
+    if allow_proxy && cached_hit.is_none() && should_cache_video(&details, path, cache_root.as_deref()) {
+        if let Some(target_mp4) = cache_root.as_deref().and_then(|dir| proxy_target_in(dir, path)) {
+            return spawn_proxy_builder(path, &details, out_w, out_h, fps_cap, target_mp4);
+        }
+    }
+
+    let out_fps = effective_video_fps(fps_cap, details.fps);
+    let vf = if out_w == details.width && out_h == details.height {
+        format!("fps={out_fps}")
+    } else {
+        format!("fps={out_fps},scale={out_w}:{out_h}:flags=fast_bilinear")
+    };
 
     let initial_seek = if seek_secs > 0.05 {
-        let wrapped = duration_secs
+        let wrapped = details
+            .duration_secs
             .filter(|&d| d > 0.5)
             .map(|d| seek_secs % d)
             .unwrap_or(seek_secs);
@@ -223,7 +505,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
         None
     };
 
-    let (child, mut stdout) = spawn_ffmpeg_child(path, &vf, initial_seek)?;
+    let (child, mut stdout) = spawn_ffmpeg_child(play_path, &vf, initial_seek)?;
     let child_slot = Arc::new(Mutex::new(Some(child)));
     let child_for_thread = Arc::clone(&child_slot);
     let mailbox = Arc::new(Mutex::new(FrameMailbox {
@@ -233,7 +515,7 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
     let mailbox_for_thread = Arc::clone(&mailbox);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop_flag);
-    let path_owned = path.to_path_buf();
+    let path_owned = play_path.to_path_buf();
     let had_initial_seek = initial_seek.is_some();
 
     let byte_len = (out_w as usize) * (out_h as usize) * 4;
@@ -288,14 +570,17 @@ fn spawn_video_stream(path: &Path, fps_cap: u32, seek_secs: f64) -> Result<Media
         stop_flag,
         worker: Some(worker),
         child: child_slot,
+        proxy_result: Arc::new(Mutex::new(None)),
+        proxy_tmp: None,
         is_video: true,
+        is_optimizing: false,
         effective_fps: out_fps,
-        duration_secs,
+        duration_secs: details.duration_secs,
         error: None,
     })
 }
 
-fn probe_video_details(path: &Path) -> Result<(u32, u32, Option<f64>, Option<f64>), String> {
+fn probe_video_details(path: &Path) -> Result<VideoDetails, String> {
     let mut cmd = Command::new(resolve_tool("ffprobe.exe"));
     cmd.args([
         "-v",
@@ -303,9 +588,9 @@ fn probe_video_details(path: &Path) -> Result<(u32, u32, Option<f64>, Option<f64
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate:format=duration",
+        "stream=width,height,avg_frame_rate,codec_name:format=duration",
         "-of",
-        "csv=p=0:s=x",
+        "default=noprint_wrappers=1",
     ])
     .arg(path)
     .stdin(Stdio::null())
@@ -323,7 +608,7 @@ fn probe_video_details(path: &Path) -> Result<(u32, u32, Option<f64>, Option<f64
         return Err(format!("ffprobe error: {}", err.trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_ffprobe_full(&text)
+    parse_ffprobe_kv(&text)
 }
 
 pub fn effective_video_fps(fps_cap: u32, src_fps: Option<f64>) -> u32 {
@@ -348,6 +633,36 @@ fn parse_ffprobe_fps(token: &str) -> Option<f64> {
     }
 }
 
+pub fn parse_ffprobe_kv(text: &str) -> Result<VideoDetails, String> {
+    let mut width = None;
+    let mut height = None;
+    let mut fps = None;
+    let mut duration_secs = None;
+    let mut codec = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "width" => width = v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+                "height" => height = v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+                "avg_frame_rate" => fps = parse_ffprobe_fps(v),
+                "duration" => {
+                    duration_secs = v.trim().parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
+                }
+                "codec_name" => codec = v.trim().to_ascii_lowercase(),
+                _ => {}
+            }
+        }
+    }
+    Ok(VideoDetails {
+        width: width.ok_or_else(|| "ffprobe returned no video width".to_string())?,
+        height: height.ok_or_else(|| "ffprobe returned no video height".to_string())?,
+        fps,
+        duration_secs,
+        codec,
+    })
+}
+
+#[cfg(test)]
 fn parse_ffprobe_full(text: &str) -> Result<(u32, u32, Option<f64>, Option<f64>), String> {
     let mut stream_info = None;
     let mut duration = None;
@@ -373,6 +688,7 @@ pub fn parse_ffprobe_info(text: &str) -> Result<(u32, u32, Option<f64>), String>
     Ok((w, h, duration))
 }
 
+#[cfg(test)]
 pub fn parse_ffprobe_dimensions(text: &str) -> Result<(u32, u32), String> {
     let first_line = text
         .lines()
@@ -489,6 +805,51 @@ mod tests {
     }
 
     #[test]
+    fn ffprobe_kv_and_proxy_cache_rules_work() {
+        let kv = "codec_name=av1\r\nwidth=3840\r\nheight=2160\r\navg_frame_rate=21672000/361561\r\nduration=20.086722\r\n";
+        let d = parse_ffprobe_kv(kv).unwrap();
+        assert_eq!((d.width, d.height), (3840, 2160));
+        assert_eq!(d.codec, "av1");
+        assert!((d.fps.unwrap() - 59.94).abs() < 0.05);
+        assert!((d.duration_secs.unwrap() - 20.086722).abs() < 0.001);
+
+        let cache = Path::new(r"C:\AppData\chiselith\cache");
+        assert!(should_cache_video(&d, Path::new(r"C:\vids\4k.mp4"), Some(cache)));
+        assert!(!should_cache_video(&d, &cache.join("abc.mp4"), Some(cache)));
+
+        let small_h264 = VideoDetails {
+            width: 640,
+            height: 360,
+            fps: Some(30.0),
+            duration_secs: Some(15.0),
+            codec: "h264".to_string(),
+        };
+        assert!(!should_cache_video(&small_h264, Path::new(r"C:\vids\small.mp4"), Some(cache)));
+
+        let too_long = VideoDetails {
+            width: 1920,
+            height: 1080,
+            fps: Some(30.0),
+            duration_secs: Some(600.0),
+            codec: "h264".to_string(),
+        };
+        assert!(!should_cache_video(&too_long, Path::new(r"C:\vids\movie.mp4"), Some(cache)));
+
+        let dir = std::env::temp_dir().join("chiselith_proxy_cache_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.mp4");
+        fs::write(&src, b"dummy").unwrap();
+        let target = proxy_target_in(&dir, &src).unwrap();
+        fs::write(&target, b"mp4").unwrap();
+        fs::write(target.with_extension("mp4.tmp"), b"tmp").unwrap();
+        remove_cache_in(&dir, &src);
+        assert!(!target.exists());
+        assert!(!target.with_extension("mp4.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "requires local ffmpeg.exe / ffprobe.exe in PATH"]
     fn streams_mp4_frames_and_stops_cleanly() {
         let mp4 = std::env::temp_dir().join("chiselith_live_test.mp4");
@@ -529,7 +890,34 @@ mod tests {
         assert_eq!((frame.width, frame.height), (640, 360));
         assert_eq!(frame.rgba.len(), 640 * 360 * 4);
         assert!(player.duration_secs.is_some());
-        player.stop();
+        if player.is_optimizing {
+            let opt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+            while std::time::Instant::now() < opt_deadline {
+                if let Some(res) = player.poll_proxy_ready() {
+                    res.expect("proxy optimization succeeds");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            assert!(!player.is_optimizing, "timed out waiting for proxy cache");
+            player.stop();
+            let mut cached = MediaPlayer::open(&mp4, 30);
+            assert!(cached.is_video && !cached.is_optimizing);
+            let deadline_c = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut got_c = None;
+            while std::time::Instant::now() < deadline_c {
+                if let Some(f) = cached.take_latest_frame() {
+                    got_c = Some(f);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(got_c.is_some(), "cached proxy should stream RGBA frames");
+            cached.stop();
+        } else {
+            player.stop();
+        }
+        remove_cache_for_path(&mp4);
 
         // Also test resume seek from ~1.0s on a 4s two-color video (blue first 2s, red last 2s).
         let seek_mp4 = std::env::temp_dir().join("chiselith_seek_test.mp4");
