@@ -43,3 +43,5 @@
                                                                           v
                                                             [win32 (D3D11 + DirectComposition ASCII shader hosts)]
 ```
+
+- [EXISTS] LICENSE contains the MIT terms for Chiselith; Cargo.toml declares MIT and README.md links to LICENSE.

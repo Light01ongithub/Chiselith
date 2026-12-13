@@ -134,3 +134,7 @@ src/
 ├── ui.rs      # Custom dark Win32 Settings | History UI, keyboard nav, lazy Windows UIA provider, adaptive scroll, --pick-file
 └── config.rs  # JSON settings & history persistence + clamping
 ```
+
+## License
+
+Chiselith is distributed under the [MIT License](LICENSE). Third-party components retain their own licenses.

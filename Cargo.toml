@@ -2,6 +2,7 @@
 name = "chiselith"
 version = "0.2.4"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 fontdue = "0.9"
